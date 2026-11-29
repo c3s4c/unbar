@@ -511,11 +511,12 @@ The Aether library is built at **the app's own minimum API level first**:
 | `AETHER_API_LEVEL` (preferred) | **21** | The library then matches the APK exactly and the Aether backend loads on **every** device Unbar supports. |
 | `AETHER_API_LEVEL_FALLBACK` | **29** | The level upstream Aether itself uses for its Android builds (its `.github/workflows/release.yml` builds the Android targets with `cargo ndk … --platform 29`). Used **only** for an ABI whose API-21 build fails. |
 
-**The fallback is per ABI.** Upstream Aether is only known to build at API 29;
-whether its dependency tree still compiles at API 21 is not known (and has not
-been tested — see [§9](#9-limitations)). The script therefore tries API 21
-first and, for that ABI alone, retries at API 29. The result of every ABI is
-recorded in the build-info file (§6.2), and the CI log prints it.
+**The fallback is per ABI.** Upstream Aether only documents an API-29 build, so
+the script tries API 21 first and, for that ABI alone, retries at API 29 if the
+API-21 build fails. **The API-21 build has since succeeded for all three ABIs**
+([§6.4](#64-what-the-first-ci-build-proved-2026-11-29)) — the fallback was
+never used. The result of every ABI is recorded in the build-info file (§6.2),
+and the CI log prints it.
 
 **Why the levels may differ safely.** The JNI shim does **not** link against
 `libaether.so`:
@@ -573,12 +574,15 @@ Two more things the first run showed, and what was done about them:
 * The repository secret `UNBAR_DEBUG_KEYSTORE_BASE64` was not set, so the
   "Restore debug keystore" step failed (and, before it was made
   optional, failed the whole job). It is now optional: without the
-  secret the build uses Gradle's auto-generated debug keystore. **Set the
-  secret** — otherwise every CI debug APK has a different signature and
-  cannot be installed over a previously installed one.
+  secret the build uses Gradle's auto-generated debug keystore. **The
+  secret is now configured** — see [§7.5](#75-repository-secrets-the-workflow-needs)
+  for the full list of the eight secrets the workflow reads.
 
-The build script prints the API level recorded in each ELF and warns when it
-does not match the level that ABI was built for.
+The build script prints the API level recorded in each ELF. If the level
+disagrees with the one the ABI was built for, the script **removes the
+library from `jniLibs` and fails the build** — so a mislevelled library
+can never reach an APK, and the APK-content check in §7.2 can never
+publish an Aether-labelled APK that is missing an ABI.
 
 ---
 
@@ -671,7 +675,12 @@ source set and packages it. The Aether-relevant steps are exactly:
         id: ndk
         uses: nttld/setup-ndk@v1
         with:
-          ndk-version: 27.2.12479018
+          # NOTE: the NDK must be requested by its RELEASE TAG (r27c),
+          # not by its version number (27.2.12479018): the action
+          # resolves the tag and answers "404 Unexpected HTTP response"
+          # for the plain version number. r27c IS version 27.2.12479018,
+          # so this still satisfies `ndkVersion` in build.gradle.kts.
+          ndk-version: r27c
 
       - name: Install Rust (Aether build)
         uses: dtolnay/rust-toolchain@stable
@@ -818,6 +827,54 @@ one) — see [§10](#10-license-obligations-important).
 * `libaether.so` is **not** committed: `android/app/src/main/jniLibs/` is
   git-ignored, the scratch checkout (`.aether-build/`) is git-ignored too, and
   the built library lives only in the CI workspace.
+
+### 7.5 Repository secrets the workflow needs
+
+The workflow reads eight repository secrets (`gh secret set …`). **Without
+them the jobs fail** — they are not optional, except for the debug keystore
+(see below).
+
+| Secret | Used by | Value |
+|---|---|---|
+| `UNBAR_DEBUG_KEYSTORE_BASE64` | debug job | The debug keystore, base64-encoded. |
+| `UNBAR_DEBUG_KEYSTORE_PASSWORD` | debug job | Its store password. |
+| `UNBAR_DEBUG_KEY_ALIAS` | debug job | Its key alias. |
+| `UNBAR_DEBUG_KEY_PASSWORD` | debug job | Its key password. |
+| `UNBAR_RELEASE_KEYSTORE_BASE64` | release job | The release keystore, base64-encoded. |
+| `UNBAR_KEYSTORE_PASSWORD` | release job | Its store password. |
+| `UNBAR_KEY_ALIAS` | release job | Its key alias. |
+| `UNBAR_KEY_PASSWORD` | release job | Its key password. |
+
+The keystores are **PKCS12** (`storeType = "PKCS12"` in
+`android/app/build.gradle.kts`) and a PKCS12 keystore cannot have a key
+password different from its store password — set both to the same value.
+
+**Why the debug keystore exists at all.** Gradle's auto-generated debug
+keystore is different on every runner, so without a fixed one no CI debug
+APK can be installed over a previously installed one (Android refuses the
+mismatched signature). The "Restore debug keystore" step is therefore
+optional only in the sense that a *missing* secret degrades to the
+auto-generated key with a warning — but a fixed key should be configured.
+
+Create them with:
+
+```bash
+# once, on a machine with a JDK
+keytool -genkeypair -v -keystore debug.keystore -storetype PKCS12 \
+  -alias unbar-debug -keyalg RSA -keysize 2048 -validity 10000 \
+  -storepass <password> -keypass <password> \
+  -dname "CN=Unbar Debug, OU=Unbar, O=Unbar, C=IR"
+
+base64 -w0 debug.keystore | gh secret set UNBAR_DEBUG_KEYSTORE_BASE64
+gh secret set UNBAR_DEBUG_KEYSTORE_PASSWORD --body '<password>'
+gh secret set UNBAR_DEBUG_KEY_ALIAS         --body 'unbar-debug'
+gh secret set UNBAR_DEBUG_KEY_PASSWORD      --body '<password>'
+```
+
+The **release** keystore is the app's identity for every future update:
+**losing it means the app can never be updated in place** on a device that
+already has it. Keep a copy of the file and its password somewhere safe and
+outside the repository.
 
 ---
 
