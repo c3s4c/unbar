@@ -86,17 +86,21 @@ jobs:
       # restoring it keeps every CI debug APK on the same debug cert,
       # so it installs over the previous one (see build.gradle.kts).
       #
-      # The secret is NOT available to a pull request from a fork, so a
-      # missing secret is a warning, not an error: the build continues
-      # with Gradle's auto-generated debug keystore (build.gradle.kts
-      # only uses the restored file when it exists). The cost is that
-      # such an APK has a different signature than the one installed
-      # from a main-branch build and cannot be installed over it
-      # without uninstalling first.
+      # The secret is not available to a pull request from a fork, and
+      # it may simply not be configured at all — so a missing secret is
+      # a warning, not an error: the build continues with Gradle's
+      # auto-generated debug keystore (build.gradle.kts only uses the
+      # restored file when it exists).
+      #
+      # The cost of the fallback: the auto-generated key is different on
+      # every runner, so such an APK has a different signature than one
+      # installed from a main-branch build and cannot be installed over
+      # it without uninstalling first. Set the repository secret
+      # UNBAR_DEBUG_KEYSTORE_BASE64 to avoid that.
       - name: Restore debug keystore
         run: |
           if [ -z "$UNBAR_DEBUG_KEYSTORE_BASE64" ]; then
-            echo "::warning::UNBAR_DEBUG_KEYSTORE_BASE64 is not available (pull request from a fork); Gradle will use its auto-generated debug keystore."
+            echo "::warning::UNBAR_DEBUG_KEYSTORE_BASE64 is not set (not configured, or not available to a fork pull request); Gradle will use its auto-generated debug keystore, so this APK cannot be installed over a CI-signed one."
             exit 0
           fi
           echo "$UNBAR_DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
@@ -345,7 +349,12 @@ jobs:
         id: ndk
         uses: nttld/setup-ndk@v1
         with:
-          ndk-version: 27.2.12479018
+          # NOTE: the NDK must be requested by its RELEASE TAG (r27c),
+          # not by its version number (27.2.12479018): the action
+          # resolves the tag and answers "404 Unexpected HTTP response"
+          # for the plain version number. r27c IS version 27.2.12479018,
+          # so this still satisfies `ndkVersion` in build.gradle.kts.
+          ndk-version: r27c
 
       - name: Install Rust (Aether build)
         uses: dtolnay/rust-toolchain@stable

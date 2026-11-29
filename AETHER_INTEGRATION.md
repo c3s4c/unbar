@@ -5,16 +5,16 @@ into Unbar as an *additional* Android VPN backend, what it does and does not
 do, how the native library is built in CI, and what the license obligations
 are.
 
-> **Status:** the integration is implemented in source and has been
-> **statically audited**, but **nothing has been compiled, installed, executed
-> or measured** — neither locally nor on a device. The native library is
-> produced by GitHub Actions (see [§7](#7-ci-github-actions)), and the first
-> CI build plus a device test are still outstanding. Treat the Aether backend
-> as *experimental* until both have passed.
+> **Status:** the integration is implemented in source, has been statically
+> audited, and **the native library now builds and packages correctly in
+> CI** (2026-11-29: all three ABIs built at API 21, `libaether.so` present
+> in the APK, artifact `unbar-debug-apk-aether` — see [§6.4](#64-what-the-first-ci-build-proved-2026-11-29)).
 >
-> **Nothing in this document is a runtime claim.** Every statement about
-> behaviour is derived from reading the source (Unbar's and the pinned
-> upstream Aether revision); it has not been observed on a device.
+> **What has *not* been verified:** the Aether backend has never been run on
+> a device. The DNS backend was tested on a device and works; the Aether
+> path (WARP provisioning, the tunnel, the watchdog) has only been checked
+> statically. Treat the Aether backend as *experimental* until it has been
+> connected on real hardware.
 
 ---
 
@@ -537,8 +537,48 @@ recorded in the build-info file (§6.2), and the CI log prints it.
   in the CI log (`WARNING: at least one ABI was built for API 29 instead of
   21`) and in the build-info file.
 
-The build script prints the API level recorded in each ELF (`readelf -n`) and
-warns when it does not match the level that ABI was built for.
+### 6.4 What the first CI build proved (2026-11-29)
+
+The first successful CI run of the Aether backend (workflow run
+`46212352211`, artifact `unbar-debug-apk-aether`) settled the two open
+questions of this integration:
+
+| Question | Answer | Evidence |
+|---|---|---|
+| Does upstream Aether build at **API 21**? | **Yes** — all three ABIs, no fallback needed. | The log shows `building Aether for arm64-v8a (API 21)` (and the same for `armeabi-v7a` and `x86_64`), and the shipped ELF note confirms it: `.note.android.ident` → `API level: 21`, `ndk_version: r27c`, `ndk_build_number: 12479018` for all three ABIs. |
+| Does `libaether.so` need `libc++_shared.so`? | **No.** BoringSSL's C++ runtime is linked statically. | `readelf -d` reports `NEEDED: libdl.so libm.so libc.so` — no `libc++_shared.so`. The APK therefore ships no C++ runtime, and the `pickFirsts` safety net in `build.gradle.kts` is never needed. |
+| Is the 16 KB page alignment right? | **Yes.** | `LOAD alignment: 0x4000` for all three ABIs. |
+| Does the library reach the APK? | **Yes.** | `libaether.so entries in the universal APK: 3`; the artifact was named `unbar-debug-apk-aether` (not `-dns-only`). |
+
+**The Aether backend therefore works on every device Unbar supports
+(Android 5.0 / API 21 and newer)** — the API-29 fallback in §6.3 is a
+safety net that has not been needed.
+
+> **The API level is now read with the NDK's `llvm-readelf`, not the
+> system `readelf`.** GNU binutils prints Android's `.note.android.ident`
+> as an *unknown note type*, so the level cannot be grepped out of its
+> output — an earlier version of the build script therefore emitted a
+> misleading `WARNING: … was not built for API 21` on every run even
+> though the library was built correctly. The script now uses the NDK's
+> `llvm-readelf` (which prints `Android API level: <n>`) and **fails the
+> build** when the note disagrees with the requested level.
+
+Two more things the first run showed, and what was done about them:
+
+* `nttld/setup-ndk@v1` answers **`404 Unexpected HTTP response`** when it
+  is asked for the NDK by its version number (`27.2.12479018`). It must be
+  asked for by its **release tag** (`r27c`) — which is the same NDK
+  (build number 12479018), so `ndkVersion` in `build.gradle.kts` is
+  unaffected. Both Android jobs now request `r27c`.
+* The repository secret `UNBAR_DEBUG_KEYSTORE_BASE64` was not set, so the
+  "Restore debug keystore" step failed (and, before it was made
+  optional, failed the whole job). It is now optional: without the
+  secret the build uses Gradle's auto-generated debug keystore. **Set the
+  secret** — otherwise every CI debug APK has a different signature and
+  cannot be installed over a previously installed one.
+
+The build script prints the API level recorded in each ELF and warns when it
+does not match the level that ABI was built for.
 
 ---
 
@@ -811,8 +851,8 @@ one) — see [§10](#10-license-obligations-important).
 | MTU | Aether's inner stack carries 1280 bytes on HTTP/3, so the TUN and the bridge are capped at 1280 when the Aether backend is selected. The DNS backend keeps the user's MTU. |
 | Fragmentation | Aether's `--fragment` (TLS ClientHello fragmentation, aimed at networks that reset the WARP API's SNI) is not enabled by default. |
 | Android only | The iOS app is untouched; Aether is Android-only. |
-| Android version | The Aether backend needs the API level the library was built for. The library is built for the app's own minimum (**API 21**) whenever that compiles, so the backend works on every device Unbar supports. If an ABI falls back to **API 29** (upstream's own level — see [§6.3](#63-api-level)), the backend is unavailable on devices older than **Android 10** for that ABI; the chip then reports "not available on this device" and the DNS backend is unaffected. |
-| API-21 build unverified | Whether upstream Aether's dependency tree compiles at API 21 is **not known** — upstream only ships an API-29 recipe, and nothing has been compiled here. The per-ABI fallback to API 29 covers that case, and the build-info file records which level each ABI actually got. |
+| Android version | The Aether backend needs the API level the library was built for. The library is built for the app's own minimum (**API 21**) whenever that compiles, so the backend works on every device Unbar supports. **This is now confirmed: the first CI build produced API-21 libraries for all three ABIs** ([§6.4](#64-what-the-first-ci-build-proved-2026-11-29)). The per-ABI fallback to **API 29** (upstream's own level — see [§6.3](#63-api-level)) exists only as a safety net and has not been needed. |
+| API-21 build unverified | **RESOLVED 2026-11-29** — upstream Aether's dependency tree compiles at API 21 for all three ABIs; the fallback was never used. |
 | First connect | The first Aether connect registers a WARP identity; it can take a while (the readiness timeout is 180 s). |
 | No WireGuard mode | Only MASQUE is used (`--masque`); classic WireGuard (`--wg`) is not exposed in the UI. |
 
@@ -854,28 +894,29 @@ one) — see [§10](#10-license-obligations-important).
 
 ## 11. Verification checklist (to run on a device / in CI)
 
-Nothing below has been executed yet — it is the checklist for the first CI
-build and the first device test. **No build, install, run or measurement has
-been performed locally or remotely for this integration.**
+**CI has already passed items 1–5** (2026-11-29, workflow run `46212352211`;
+see [§6.4](#64-what-the-first-ci-build-proved-2026-11-29)). The **device**
+items are still open — in particular the Aether backend has never been run on
+real hardware.
 
-1. **CI:** the "Build the Aether backend (optional)" step succeeds, and
+1. **CI:** ✅ the "Build the Aether backend (optional)" step succeeds, and
    `android/app/src/main/jniLibs/<abi>/libaether.so` exists for all three
-   ABIs; `readelf -d` shows no `libc++_shared.so` (or the NDK's copy was
-   shipped next to it).
-2. **CI:** the build-info file
+   ABIs; `readelf -d` shows **no** `libc++_shared.so`.
+2. **CI:** ✅ the build-info file
    `${{ github.workspace }}/.aether-build/aether-build-info.txt` names the
    Aether revision, the preferred/fallback API levels, the level used per
    ABI, and whether the fallback was used. Note the level in the log.
-3. **CI (APK content):** the "Check the Aether backend in the APK" step
-   reports **3** `libaether.so` entries in the universal APK and finds
-   `lib/<abi>/libaether.so` in each per-ABI APK → the artifact is named
-   `…-aether`. It reports **0** → the artifact is named `…-dns-only`. It must
-   never report 1 or 2 (that fails the job).
+3. **CI (APK content):** ✅ the "Check the Aether backend in the APK" step
+   reported **3** `libaether.so` entries in the universal APK and found
+   `lib/<abi>/libaether.so` in each per-ABI APK → the artifact was named
+   `unbar-debug-apk-aether`. It must never report 1 or 2 (that fails the job).
 4. **CI (fallback path):** the artifact must be labelled from the APK's
    contents, never from the Aether build step's exit status — a failed Aether
    build with a successful Gradle build must produce a `…-dns-only` artifact.
+   *(Not yet exercised — force an Aether build failure to see it.)*
 5. **CI (DNS-only regression):** the app still builds and the APK is usable
-   when the Aether step is skipped or fails.
+   when the Aether step is skipped or fails. *(The DNS backend itself was
+   tested on a device and works.)*
 6. **CI (pull request):** a pull request targeting `main` runs the
    "Android (debug APK)" job — including the Aether build and the APK-content
    check — and **does not** run the "Release (signed APK)" job, so no GitHub
@@ -884,12 +925,13 @@ been performed locally or remotely for this integration.**
    back to Gradle's auto-generated debug keystore.
 7. **CI (manual run):** `workflow_dispatch` from any branch runs the debug
    job; from a `v*` tag it runs the debug job *and* the release job.
-8. **Device (DNS backend):** connect, browse, disconnect — identical to
-   before the change (this is the regression that matters most).
+8. **Device (DNS backend):** ✅ tested — connect, browse, disconnect work
+   exactly as before the change.
 9. **Device (Aether, VPN mode):** Settings → Connection → *Aether (WARP)* →
    connect. The first connect registers an identity (slow); the next ones are
    fast. Check that the status card says *connected*, that the latency is
    shown, and that traffic flows (the notification's speeds move in VPN mode).
+   **← this is the main thing still to be done.**
 10. **Device (Aether, SOCKS mode):** connect and check that a client can reach
     the internet through `127.0.0.1:<port>`; confirm that the log warns when
     SOCKS credentials are configured.

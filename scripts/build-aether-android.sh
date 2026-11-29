@@ -109,6 +109,20 @@ export ANDROID_NDK_HOME="$NDK_HOME"
 export ANDROID_NDK_ROOT="$NDK_HOME"
 log "NDK: $ANDROID_NDK_HOME"
 
+# The NDK ships llvm-readelf, which understands Android's own ELF note
+# (.note.android.ident) and prints "Android API level: <n>". GNU
+# binutils' readelf prints the same note as an unknown type, so the
+# level cannot be grepped out of its output — see the verification
+# section below.
+LLVM_READELF=""
+for candidate in "$NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-readelf; do
+  if [ -x "$candidate" ]; then
+    LLVM_READELF="$candidate"
+    break
+  fi
+done
+[ -n "$LLVM_READELF" ] && log "llvm-readelf: $LLVM_READELF"
+
 # ------------------------------------------------------------------
 # Source (pinned revision, fetched shallow)
 # ------------------------------------------------------------------
@@ -279,18 +293,48 @@ for abi in $AETHER_ABIS; do
     *) log "WARNING: $abi is not aligned to a 16 KB page size (expected 0x4000)" ;;
   esac
 
-  # The library's Android API level, as recorded in the ELF. It must
-  # match the level this ABI was built for. The note is captured
+  # The library's Android API level, as recorded in the ELF's
+  # .note.android.ident section. It must match the level this ABI was
+  # built for.
+  #
+  # GNU binutils' readelf prints that note as an unknown type, so the
+  # level cannot be read out of its output — only llvm-readelf (shipped
+  # with the NDK) decodes it. The note bytes are read into a variable
   # first: `readelf | grep | head` would let grep die from SIGPIPE
   # under `set -o pipefail` and lose the note.
-  notes="$(readelf -n "$lib" 2>/dev/null || true)"
-  api_note="$(printf '%s\n' "$notes" | grep -i 'API level' || true)"
-  api_note="$(printf '%s\n' "$api_note" | sed -n '1p')"
-  log "$abi API note: ${api_note:-none}"
-  case "$api_note" in
-    *"$level"*) : ;;
-    *) log "WARNING: $abi was not built for API $level (see AETHER_INTEGRATION.md, section 6.3)" ;;
-  esac
+  api_level=""
+  if [ -n "$LLVM_READELF" ]; then
+    notes="$("$LLVM_READELF" -n "$lib" 2>/dev/null || true)"
+    api_level="$(printf '%s\n' "$notes" \
+      | sed -n 's/.*Android API level:[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
+      | sed -n '1p')"
+  fi
+  if [ -z "$api_level" ]; then
+    # Fallback for a binutils readelf that does understand the note.
+    notes="$(readelf -n "$lib" 2>/dev/null || true)"
+    api_level="$(printf '%s\n' "$notes" \
+      | sed -n 's/.*API level:[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
+      | sed -n '1p')"
+  fi
+
+  if [ -z "$api_level" ]; then
+    # No readable note. That is NOT proof of a wrong level: cargo-ndk
+    # was given --platform "$level" explicitly, so the build level is
+    # known. Only a note that disagrees is a real problem.
+    log "$abi API note: not readable (the level was set to $level via cargo-ndk --platform)"
+  else
+    log "$abi API note: API level $api_level"
+    if [ "$api_level" != "$level" ]; then
+      # A library built for another API level cannot load on every
+      # device the APK supports. It is removed from the jniLibs
+      # directory so that it can never reach the APK (the APK check in
+      # the workflow then sees fewer than three entries and fails the
+      # job, instead of publishing a mislabelled Aether APK), and the
+      # build is aborted.
+      rm -f "$AETHER_OUT_DIR/$abi/libaether.so"
+      fail "$abi was built for API $api_level, not $level — the library was removed from $AETHER_OUT_DIR so it cannot be packaged (see AETHER_INTEGRATION.md, section 6.3)"
+    fi
+  fi
 done
 
 if [ "$used_fallback" -eq 1 ]; then
