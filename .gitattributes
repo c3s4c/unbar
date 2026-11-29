@@ -1,0 +1,7 @@
+# The shell scripts in this repository are executed by bash on the CI
+# runners (Linux). A carriage return at the end of a line becomes part
+# of the command word, which can turn a valid option into an invalid
+# one ("set: pipefail\r: invalid option name"). The line endings of a
+# file must not depend on the platform it was checked out on, so they
+# are pinned here: LF in the repository and LF in every working tree.
+*.sh text eol=lf
