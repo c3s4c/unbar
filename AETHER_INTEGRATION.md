@@ -555,14 +555,33 @@ questions of this integration:
 (Android 5.0 / API 21 and newer)** — the API-29 fallback in §6.3 is a
 safety net that has not been needed.
 
-> **The API level is now read with the NDK's `llvm-readelf`, not the
-> system `readelf`.** GNU binutils prints Android's `.note.android.ident`
-> as an *unknown note type*, so the level cannot be grepped out of its
-> output — an earlier version of the build script therefore emitted a
-> misleading `WARNING: … was not built for API 21` on every run even
-> though the library was built correctly. The script now uses the NDK's
-> `llvm-readelf` (which prints `Android API level: <n>`) and **fails the
-> build** when the note disagrees with the requested level.
+> **How the API level is verified.** The library records its Android API
+> level in the ELF note `.note.android.ident`, whose descriptor starts
+> with the level as a 32-bit little-endian integer. **Neither tool
+> pretty-prints that note**: GNU binutils has no support for it at all
+> (it prints `Unknown note type`), and the NDK's `llvm-readelf` (LLVM
+> 18) only has a pretty form for the *memtag* note. Both print the
+> descriptor as raw bytes instead:
+>
+> ```
+> Displaying notes found in: .note.android.ident
+>   Owner                Data size  Description
+>   Android              0x00000040  Unknown note type: (0x00000001)
+>       description data: 15 00 00 00 72 32 37 63 ...
+> ```
+>
+> The build script reads those bytes (`15 00 00 00` = API 21) and
+> compares the level with the one the ABI was built for. **A mismatch
+> fails the build and the library is deleted from `jniLibs`**, so it can
+> never reach the APK; an unreadable note is treated the same way. The
+> parser has its own test, `scripts/test-aether-api-level.sh`, which
+> the workflow runs before the (much slower) Aether build.
+>
+> The first version of this check looked for a `Android API level: <n>`
+> line that **no tool ever prints**, so it silently fell through to
+> "not readable" and verified nothing — while the log still said the
+> check had run. The check is now based on the real output format and
+> is covered by the test above.
 
 Two more things the first run showed, and what was done about them:
 
@@ -579,10 +598,13 @@ Two more things the first run showed, and what was done about them:
   for the full list of the eight secrets the workflow reads.
 
 The build script prints the API level recorded in each ELF. If the level
-disagrees with the one the ABI was built for, the script **removes the
-library from `jniLibs` and fails the build** — so a mislevelled library
-can never reach an APK, and the APK-content check in §7.2 can never
-publish an Aether-labelled APK that is missing an ABI.
+disagrees with the one the ABI was built for — **or if the note cannot be
+read at all** — the script **removes the library from `jniLibs` and fails
+the build**. The Aether build step is `continue-on-error`, so the job
+still goes on and builds the DNS-only app, and the APK-content check in
+§7.2 labels the artifact `-dns-only`. A library whose API level was never
+confirmed can therefore never reach an APK, and an Aether-labelled APK is
+never published with a missing ABI.
 
 ---
 
@@ -656,18 +678,19 @@ each job is:
 4. Install gomobile
 5. Build the shared core (.aar)          ← the Go DNS backend
 6. Restore the debug/release keystore
-7. Install the Android NDK (Aether build)
-8. Install Rust (Aether build)
-9. Install the native build tools (Aether build)
-10. Restore the Rust build cache (Aether)
-11. Build the Aether backend (optional)   ← writes src/main/jniLibs/<abi>/
-12. Save the Rust build cache (Aether)
-13. Build debug APK / Build signed release APK   ← Gradle packages libaether.so
-14. Check the Aether backend in the APK    ← inspects the finished APK
-15. Upload debug APK / Create GitHub Release
+7. Test the Aether API-level parser      ← a second, no build
+8. Install the Android NDK (Aether build)
+9. Install Rust (Aether build)
+10. Install the native build tools (Aether build)
+11. Restore the Rust build cache (Aether)
+12. Build the Aether backend (optional)   ← writes src/main/jniLibs/<abi>/
+13. Save the Rust build cache (Aether)
+14. Build debug APK / Build signed release APK   ← Gradle packages libaether.so
+15. Check the Aether backend in the APK    ← inspects the finished APK
+16. Upload debug APK / Create GitHub Release
 ```
 
-Step 11 runs **before** step 13, so Gradle sees the library in the `jniLibs`
+Step 12 runs **before** step 14, so Gradle sees the library in the `jniLibs`
 source set and packages it. The Aether-relevant steps are exactly:
 
 ```yaml
@@ -736,7 +759,7 @@ Job-level environment (identical in both Android jobs):
       AETHER_API_LEVEL_FALLBACK: "29"
 ```
 
-### 7.2 The APK-content check (step 14)
+### 7.2 The APK-content check (step 15)
 
 The library only counts as shipped when it is really **inside** the APK, so the
 job inspects the finished file instead of trusting the build script:
@@ -951,14 +974,19 @@ outside the repository.
 
 ## 11. Verification checklist (to run on a device / in CI)
 
-**CI has already passed items 1–5** (2026-11-29, workflow run `46212352211`;
-see [§6.4](#64-what-the-first-ci-build-proved-2026-11-29)). The **device**
-items are still open — in particular the Aether backend has never been run on
-real hardware.
+**CI has already passed items 1–5** (2026-11-29, workflow runs `46212352211`
+and `46220643643`; see [§6.4](#64-what-the-first-ci-build-proved-2026-11-29)).
+The **device** items are still open — in particular the Aether backend has
+never been run on real hardware.
 
 1. **CI:** ✅ the "Build the Aether backend (optional)" step succeeds, and
    `android/app/src/main/jniLibs/<abi>/libaether.so` exists for all three
    ABIs; `readelf -d` shows **no** `libc++_shared.so`.
+2. **CI:** ✅ the log shows `API note: API level 21` for all three ABIs —
+   the level is read out of the ELF's `.note.android.ident` note and
+   compared with the level the ABI was built for. The parser has its own
+   test, `scripts/test-aether-api-level.sh`, which the workflow runs
+   before the Aether build (step 7 of the step list in §7.1).
 2. **CI:** ✅ the build-info file
    `${{ github.workspace }}/.aether-build/aether-build-info.txt` names the
    Aether revision, the preferred/fallback API levels, the level used per

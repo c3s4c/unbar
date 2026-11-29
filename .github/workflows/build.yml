@@ -118,6 +118,15 @@ jobs:
       # library reports the Aether backend as "not available on this
       # device" (Settings > Connection). See AETHER_INTEGRATION.md.
       # ------------------------------------------------------------------
+      # The API-level parser of the build script is what keeps a
+      # library built for a newer Android than the app supports out of
+      # the APK. It is tested on its own first: the test takes a
+      # second, while the Aether build below takes a quarter of an
+      # hour, so a broken parser is reported immediately instead of
+      # after the whole build.
+      - name: Test the Aether API-level parser
+        run: bash scripts/test-aether-api-level.sh
+
       - name: Install the Android NDK (Aether build)
         id: ndk
         uses: nttld/setup-ndk@v1
@@ -345,6 +354,9 @@ jobs:
       # may fail without blocking the release: the DNS backend does not
       # depend on it.
       # ------------------------------------------------------------------
+      - name: Test the Aether API-level parser
+        run: bash scripts/test-aether-api-level.sh
+
       - name: Install the Android NDK (Aether build)
         id: ndk
         uses: nttld/setup-ndk@v1

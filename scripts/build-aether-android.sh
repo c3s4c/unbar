@@ -72,6 +72,47 @@ log() { printf '\n[aether] %s\n' "$*"; }
 fail() { printf '\n[aether] ERROR: %s\n' "$*" >&2; exit 1; }
 
 # ------------------------------------------------------------------
+# Android API level
+# ------------------------------------------------------------------
+#
+# Reads the API level out of the `.note.android.ident` note of an ELF
+# file, given the output of `readelf -n` (or `llvm-readelf -n`), and
+# prints it as a decimal number. Prints nothing when the note is
+# missing or cannot be understood.
+#
+# Neither tool pretty-prints this note: GNU binutils has no support
+# for it at all (it prints "Unknown note type"), and the NDK's
+# llvm-readelf only has a pretty form for the *memtag* note. Both
+# print the note's descriptor as raw bytes instead:
+#
+#   Displaying notes found in: .note.android.ident
+#     Owner                Data size  Description
+#     Android              0x00000040  Unknown note type: (0x00000001)
+#         description data: 15 00 00 00 63 00 00 00 ...
+#
+# The descriptor starts with the API level as a 32-bit little-endian
+# integer, so the first byte is the level (Android API levels are far
+# below 256) and the next three must be zero.
+#
+# The note sections are separated by an empty line, so the section
+# block ends there; only the Android ident note is looked at, and the
+# other note sections (the GNU build-id, for instance) are skipped.
+android_api_level_from_notes() {
+  local notes="$1"
+  local section hex
+
+  section="$(printf '%s\n' "$notes" \
+    | sed -n '/Displaying notes found in: \.note\.android\.ident/,/^$/p')"
+
+  hex="$(printf '%s\n' "$section" \
+    | sed -n 's/.*description data: \([0-9a-fA-F][0-9a-fA-F]\) 00 00 00.*/\1/p' \
+    | sed -n '1p')"
+
+  [ -n "$hex" ] || return 0
+  printf '%d' "0x$hex"
+}
+
+# ------------------------------------------------------------------
 # Toolchain
 # ------------------------------------------------------------------
 need() {
@@ -297,43 +338,56 @@ for abi in $AETHER_ABIS; do
   # .note.android.ident section. It must match the level this ABI was
   # built for.
   #
-  # GNU binutils' readelf prints that note as an unknown type, so the
-  # level cannot be read out of its output — only llvm-readelf (shipped
-  # with the NDK) decodes it. The note bytes are read into a variable
-  # first: `readelf | grep | head` would let grep die from SIGPIPE
-  # under `set -o pipefail` and lose the note.
+  # The note output is read into a variable first: `readelf | grep |
+  # head` would let grep die from SIGPIPE under `set -o pipefail` and
+  # lose the note.
   api_level=""
+  api_notes=""
   if [ -n "$LLVM_READELF" ]; then
-    notes="$("$LLVM_READELF" -n "$lib" 2>/dev/null || true)"
-    api_level="$(printf '%s\n' "$notes" \
-      | sed -n 's/.*Android API level:[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
-      | sed -n '1p')"
+    api_notes="$("$LLVM_READELF" -n "$lib" 2>/dev/null || true)"
   fi
+  if [ -z "$api_notes" ]; then
+    # The NDK's llvm-readelf is preferred, but GNU readelf prints the
+    # same raw descriptor bytes and is used when it is not available.
+    api_notes="$(readelf -n "$lib" 2>/dev/null || true)"
+  fi
+
+  api_level="$(android_api_level_from_notes "$api_notes")"
+
   if [ -z "$api_level" ]; then
-    # Fallback for a binutils readelf that does understand the note.
-    notes="$(readelf -n "$lib" 2>/dev/null || true)"
-    api_level="$(printf '%s\n' "$notes" \
-      | sed -n 's/.*API level:[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
-      | sed -n '1p')"
+    # The note could not be read. The build level is still known
+    # (cargo-ndk was given --platform "$level"), but the library is not
+    # shipped unverified: it is removed from the jniLibs directory and
+    # the step fails. The step is continue-on-error, so the job goes on
+    # and builds the DNS-only app — the APK check then labels the
+    # artifact "-dns-only". Shipping an Aether-labelled APK whose API
+    # level was never confirmed is exactly what must not happen.
+    rm -f "$AETHER_OUT_DIR/$abi/libaether.so"
+    fail "$abi: the API level in .note.android.ident could not be read (expected $level); the library was removed from $AETHER_OUT_DIR so it cannot be packaged"
   fi
 
   if [ -z "$api_level" ]; then
-    # No readable note. That is NOT proof of a wrong level: cargo-ndk
-    # was given --platform "$level" explicitly, so the build level is
-    # known. Only a note that disagrees is a real problem.
-    log "$abi API note: not readable (the level was set to $level via cargo-ndk --platform)"
-  else
-    log "$abi API note: API level $api_level"
-    if [ "$api_level" != "$level" ]; then
-      # A library built for another API level cannot load on every
-      # device the APK supports. It is removed from the jniLibs
-      # directory so that it can never reach the APK (the APK check in
-      # the workflow then sees fewer than three entries and fails the
-      # job, instead of publishing a mislabelled Aether APK), and the
-      # build is aborted.
-      rm -f "$AETHER_OUT_DIR/$abi/libaether.so"
-      fail "$abi was built for API $api_level, not $level — the library was removed from $AETHER_OUT_DIR so it cannot be packaged (see AETHER_INTEGRATION.md, section 6.3)"
-    fi
+    # The note could not be read. The build level is still known
+    # (cargo-ndk was given --platform "$level"), but the library is not
+    # shipped unverified: it is removed from the jniLibs directory and
+    # the step fails. The step is continue-on-error, so the job goes on
+    # and builds the DNS-only app — the APK check then labels the
+    # artifact "-dns-only". Shipping an Aether-labelled APK whose API
+    # level was never confirmed is exactly what must not happen.
+    rm -f "$AETHER_OUT_DIR/$abi/libaether.so"
+    fail "$abi: the API level in .note.android.ident could not be read (expected $level); the library was removed from $AETHER_OUT_DIR so it cannot be packaged"
+  fi
+
+  log "$abi API note: API level $api_level"
+  if [ "$api_level" != "$level" ]; then
+    # A library built for another API level cannot load on every
+    # device the APK supports. It is removed from the jniLibs
+    # directory so that it can never reach the APK (the APK check in
+    # the workflow then sees fewer than three entries and fails the
+    # job, instead of publishing a mislabelled Aether APK), and the
+    # build is aborted.
+    rm -f "$AETHER_OUT_DIR/$abi/libaether.so"
+    fail "$abi was built for API $api_level, not $level — the library was removed from $AETHER_OUT_DIR so it cannot be packaged (see AETHER_INTEGRATION.md, section 6.3)"
   fi
 done
 
