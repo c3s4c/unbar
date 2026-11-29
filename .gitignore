@@ -23,6 +23,16 @@ local.properties
 core/unbar-core.aar
 ios/UnbarCore.xcframework
 
+# Prebuilt native libraries (the optional Aether backend's libaether.so
+# is built by CI into android/app/src/main/jniLibs/<abi>/ and is never
+# committed — see scripts/build-aether-android.sh).
+android/app/src/main/jniLibs/
+
+# Scratch checkout of the Aether sources (CI builds it here; the
+# checkout, the cargo target directory and the built library are never
+# committed).
+.aether-build/
+
 # Go build cache (do not commit the local module cache)
 # (go.sum is committed; the module cache itself lives outside the repo)
 

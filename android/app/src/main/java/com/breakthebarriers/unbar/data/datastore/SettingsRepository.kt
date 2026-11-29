@@ -18,6 +18,7 @@ import com.breakthebarriers.unbar.model.ConnectionMode
 import com.breakthebarriers.unbar.model.DiscoveryMode
 import com.breakthebarriers.unbar.model.PerAppRoutingMode
 import com.breakthebarriers.unbar.model.ResolverMode
+import com.breakthebarriers.unbar.model.VpnBackend
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -83,6 +84,7 @@ class SettingsRepository(
 
     private object Keys {
         val CONNECTION_MODE = stringPreferencesKey("connection_mode")
+        val VPN_BACKEND = stringPreferencesKey("vpn_backend")
         val ACTIVE_SERVER_ID = longPreferencesKey("active_server_id")
         val RESOLVER_MODE = stringPreferencesKey("resolver_mode")
         val RESOLVER_POOL = stringPreferencesKey("resolver_pool")
@@ -135,6 +137,9 @@ class SettingsRepository(
         }
         AppSettings(
             connectionMode = parseEnum(prefs[Keys.CONNECTION_MODE], ConnectionMode.VPN),
+            // Missing/unknown values (including every pre-Aether
+            // install) read back as the original DNS backend.
+            vpnBackend = parseEnum(prefs[Keys.VPN_BACKEND], VpnBackend.UNBAR_DNS),
             activeServerId = prefs[Keys.ACTIVE_SERVER_ID]?.takeIf { it > 0L },
             discoveryEnabled = prefs[Keys.DISCOVERY_ENABLED] ?: true,
             discoveryMode = migratedMode,
@@ -174,6 +179,13 @@ class SettingsRepository(
 
     suspend fun setConnectionMode(mode: ConnectionMode) {
         context.unbarDataStore.edit { it[Keys.CONNECTION_MODE] = mode.name }
+    }
+
+    // Backend selection is stored immediately but, like MTU, only
+    // takes effect on the next connect — the running tunnel is never
+    // torn down by a settings write.
+    suspend fun setVpnBackend(backend: VpnBackend) {
+        context.unbarDataStore.edit { it[Keys.VPN_BACKEND] = backend.name }
     }
 
     suspend fun setActiveServerId(serverId: Long?) {

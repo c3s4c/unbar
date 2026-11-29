@@ -142,6 +142,15 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+        jniLibs {
+            // The optional Aether backend (libaether.so, built by CI
+            // into src/main/jniLibs/) may need the NDK's C++ runtime;
+            // the app's own native build uses APP_STL := none and has
+            // no libc++. If two copies of libc++_shared.so ever end
+            // up in the APK, keep the first one instead of failing
+            // the build with "Duplicate native library".
+            pickFirsts += "**/libc++_shared.so"
+        }
     }
 }
 

@@ -80,3 +80,45 @@ LOCAL_LDFLAGS += -Wl,-z,common-page-size=16384
 LOCAL_LDFLAGS += -Wl,--gc-sections -s
 
 include $(BUILD_SHARED_LIBRARY)
+
+# ------------------------------------------------------------------
+# Optional Aether backend (Cloudflare WARP client, AGPL-3.0-only).
+#
+# Aether is NOT vendored in this tree: CI builds it from the pinned
+# upstream revision (scripts/build-aether-android.sh) into a Rust
+# cdylib (libaether.so) and drops it into src/main/jniLibs/<abi>/.
+#
+# The JNI shim below (aether_jni.c) is the only native glue Unbar
+# adds. It does NOT link against libaether.so: it opens it with
+# dlopen() and resolves the six FFI entry points with dlsym() at
+# runtime (see the comment at the top of aether_jni.c). That keeps
+# this build completely independent of the optional library:
+#
+#  - the app's ndk-build runs at APP_PLATFORM android-21 while
+#    libaether.so is built at the app's own minimum API level (21),
+#    or at API 29 if that does not compile (the level upstream Aether
+#    uses for its Android builds); with a link-time dependency the two
+#    API levels would be tied together, and a mismatch could fail the
+#    build of the whole APK;
+#  - a build without libaether.so (a local build, or a CI run where
+#    the Aether step failed) compiles exactly as before and Settings
+#    reports that the Aether backend is not available on this device;
+#  - a device too old for the library (only possible when the library
+#    was built at the API-29 fallback level) simply fails the dlopen()
+#    and is reported the same way.
+#
+# The shim itself is tiny and is always built; it costs a few
+# kilobytes and does nothing when the library is absent.
+# ------------------------------------------------------------------
+include $(CLEAR_VARS)
+LOCAL_PATH := $(MY_LOCAL_PATH)
+LOCAL_MODULE := aether-jni
+LOCAL_SRC_FILES := aether_jni.c
+# -ldl for dlopen()/dlsym(); -llog is unused today but kept so the
+# module matches the other JNI wrapper's link line.
+LOCAL_LDLIBS := -llog -ldl
+LOCAL_LDFLAGS += -Wl,-z,max-page-size=16384
+LOCAL_LDFLAGS += -Wl,-z,common-page-size=16384
+LOCAL_LDFLAGS += -Wl,--gc-sections -s
+
+include $(BUILD_SHARED_LIBRARY)

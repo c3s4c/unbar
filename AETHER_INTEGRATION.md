@@ -1,0 +1,914 @@
+# Aether integration (optional Android backend)
+
+This document describes how the **Aether** Cloudflare-WARP client is integrated
+into Unbar as an *additional* Android VPN backend, what it does and does not
+do, how the native library is built in CI, and what the license obligations
+are.
+
+> **Status:** the integration is implemented in source and has been
+> **statically audited**, but **nothing has been compiled, installed, executed
+> or measured** — neither locally nor on a device. The native library is
+> produced by GitHub Actions (see [§7](#7-ci-github-actions)), and the first
+> CI build plus a device test are still outstanding. Treat the Aether backend
+> as *experimental* until both have passed.
+>
+> **Nothing in this document is a runtime claim.** Every statement about
+> behaviour is derived from reading the source (Unbar's and the pinned
+> upstream Aether revision); it has not been observed on a device.
+
+---
+
+## 1. What Aether is (and what it is not)
+
+[Aether](https://github.com/CluvexStudio/Aether) (AGPL-3.0-only) is a Rust
+**userspace** censorship-circumvention client:
+
+* it provisions an identity with Cloudflare's WARP API (the first run),
+* it scans for a reachable WARP gateway (MASQUE or classic WireGuard),
+* it opens an encrypted tunnel,
+* and it serves the tunnel as a **local SOCKS5 proxy** (default
+  `127.0.0.1:1819`, no authentication).
+
+It is **not** an Android `VpnService` and it does **not** create or manage a
+TUN device. Its own documentation describes it as "a user-space proxy client"
+that a browser, terminal or system proxy points at.
+
+Therefore Unbar does **not** try to run Aether as a VPN service. Unbar keeps
+its existing Android data plane and points it at Aether:
+
+```
+Android app traffic
+        │
+        ▼
+VpnService TUN (Unbar)                 ← unchanged
+        │
+        ▼
+hev-socks5-tunnel (lwIP)               ← unchanged library, one new config switch
+        │  SOCKS5 CONNECT / UDP ASSOCIATE (standard)
+        ▼
+Aether's local SOCKS5 listener          ← the new backend
+        │
+        ▼
+Cloudflare WARP (MASQUE / HTTP-3 or HTTP-2)
+```
+
+This is the only correct integration for Aether on Android: it reuses the
+bridge, the TUN, the per-app routing, the network-change handling and the
+watchdog that Unbar already has, and replaces **only** the tunnel core.
+
+---
+
+## 2. Backend abstraction
+
+Unbar's backend choice is a single enum, `VpnBackend`
+(`android/app/src/main/java/com/breakthebarriers/unbar/model/UnbarModels.kt`):
+
+| Value | Meaning |
+|---|---|
+| `UNBAR_DNS` | The original Go/Soar DNS tunnel (Go core + its own SOCKS5 listener). **Default and unchanged.** |
+| `AETHER` | The optional Aether/WARP client, used through the same TUN + hev bridge. |
+
+The rule that keeps the change small:
+
+* **Shared:** the `VpnService` lifecycle, the TUN, `hev-socks5-tunnel`, the
+  network-change callbacks, the offline pause, the reconnect logic, the
+  notification, the usage/history accounting, the per-app routing.
+* **Backend-specific:** only the data-plane start/stop and the health signal.
+  Aether lives entirely in
+  `android/app/src/main/java/com/breakthebarriers/unbar/tunnel/AetherBackend.kt`
+  plus the JNI shim `android/app/src/main/cpp/aether_jni.c`.
+
+The setting is stored in DataStore under the key `vpn_backend`
+(`SettingsRepository`). Missing or unknown values (i.e. every install that
+predates this change) read back as `UNBAR_DNS`, so **no existing user sees any
+change in behaviour**.
+
+Changing the backend applies on the **next connect**; a settings write never
+tears a running tunnel down. If the backend changed between connects,
+`UnbarVpnService.startTunnel()` tears the previous backend down first
+(bridge → backend → TUN) before starting the new one.
+
+The selection UI is a two-chip row in **Settings → Connection**
+(`SettingsScreen.ConnectionSection`). When the native library cannot be loaded
+on the device (not packaged, or built for a newer Android than the device
+runs), the Aether chip is still shown but a red line says that the backend is
+"not available on this device" — the app never crashes on a missing library.
+
+---
+
+## 3. Traffic flow
+
+### 3.1 VPN mode (the default mode)
+
+1. `UnbarVpnService` establishes the TUN exactly as before
+   (`10.0.0.2/32` + `fd00::2/128`, default routes, DNS `8.8.8.8`, per-app
+   rules).
+2. A free loopback port is chosen: `18080` for the Go core, `18190` for Aether
+   (`AETHER_INTERNAL_SOCKS_PORT`).
+3. **DNS backend:** the Go core starts its SOCKS5 listener on that port and
+   `verifySocksListening()` proves it accepts.
+   **Aether backend:** `AetherBackend.start()` starts the Aether core with the
+   verified CLI flags and waits until Aether's SOCKS5 listener answers a real
+   SOCKS5 greeting (`05 01 00` → `05 00`).
+4. `hev-socks5-tunnel` is started on the TUN fd, pointing at that listener.
+   For Aether the bridge runs with `udp: 'udp'` (standard SOCKS5 UDP
+   ASSOCIATE) and the QUIC/non-DNS-UDP ICMP rejections are **off**, because
+   Aether carries real UDP. The DNS backend keeps `udp: 'tcp'` (Unbar's
+   `FWD_UDP` extension) and both rejections **on**, byte for byte as before.
+   The TUN and the bridge MTU are capped at 1280 for Aether (see
+   [§4.6](#46-mtu)).
+5. Traffic flows TUN → bridge → Aether → WARP.
+
+### 3.2 SOCKS mode
+
+* **DNS backend:** unchanged — the Go core's SOCKS5 listener with the user's
+  username/password on the user's port.
+* **Aether backend:** Aether's own SOCKS5 listener on the user's port.
+  Aether's SOCKS5 has **no authentication**, so the configured SOCKS
+  credentials are ignored and a warning is written to the log. The listener is
+  always bound to `127.0.0.1`, so it is never reachable from the network.
+
+### 3.3 DNS
+
+Unbar's TUN points DNS at `8.8.8.8`, and the bridge hands every port-53
+packet to its SOCKS backend.
+
+* With the **DNS backend**, the Go core intercepts all port-53 traffic and
+  answers it through the DNS tunnel (DoH).
+* With the **Aether backend**, the DNS packet travels through the tunnel as
+  ordinary UDP (SOCKS5 UDP ASSOCIATE) and is answered by `8.8.8.8` through
+  WARP. Aether's own resolver (`AETHER_DNS`, default `1.1.1.1,1.0.0.1`) is
+  only used for **domain names** inside the tunnel (SOCKS5 domain targets),
+  never for the hev bridge, which always sends IP destinations.
+
+---
+
+## 4. The native side
+
+### 4.1 Aether's C FFI
+
+Aether ships a stable C ABI in `aether/src/ffi.rs` (compiled into every crate
+type, including the `cdylib`). Unbar uses exactly these entry points:
+
+```c
+char *aether_version(void);
+char *aether_core_start(const char *arguments_json);  /* JSON array of CLI args */
+char *aether_job_poll(uint64_t id);
+char *aether_job_cancel(uint64_t id);
+char *aether_job_free(uint64_t id);
+void  aether_string_free(char *raw);                  /* frees every returned string */
+```
+
+Reply shapes (JSON):
+
+| Call | Reply |
+|---|---|
+| `aether_version` | `{"ok":true,"version":"2.4.0"}` |
+| `aether_core_start` | `{"ok":true,"job":<id>}` or `{"ok":false,"error":"…"}` |
+| `aether_job_poll` | `{"ok":true,"state":"running"}` / `{"ok":true,"state":"done","result":{…}}` |
+| `aether_job_cancel` | `{"ok":true,"cancelled":<id>}` |
+| `aether_job_free` | `{"ok":true,"freed":<id>}` |
+
+`aether_core_start` runs the **whole** Aether core (`run_with`: provisioning →
+scan → tunnel → SOCKS5 server) as a cancellable job on Aether's own tokio
+runtime. `aether_job_poll` is how Unbar learns that the job ended (with the
+error) instead of hanging.
+
+### 4.2 The JNI shim
+
+`android/app/src/main/cpp/aether_jni.c` is the only native glue Unbar adds
+(~280 lines of C): it forwards the calls above, copies the returned C string
+into the JVM and frees it with `aether_string_free`.
+
+**The signatures were checked against the pinned upstream source**
+(`aether/src/ffi.rs`, revision `ef0697…`), not against a header — Aether ships
+no C header, so the declarations are written by hand:
+
+| Upstream (`ffi.rs`) | C declaration used by the shim |
+|---|---|
+| `pub extern "C" fn aether_version() -> *mut c_char` | `char *aether_version(void)` |
+| `pub unsafe extern "C" fn aether_core_start(arguments: *const c_char) -> *mut c_char` | `char *aether_core_start(const char *arguments)` |
+| `pub extern "C" fn aether_job_poll(id: u64) -> *mut c_char` | `char *aether_job_poll(uint64_t id)` |
+| `pub extern "C" fn aether_job_cancel(id: u64) -> *mut c_char` | `char *aether_job_cancel(uint64_t id)` |
+| `pub extern "C" fn aether_job_free(id: u64) -> *mut c_char` | `char *aether_job_free(uint64_t id)` |
+| `pub unsafe extern "C" fn aether_string_free(raw: *mut c_char)` | `void aether_string_free(char *raw)` |
+
+Rust's `u64` is layout-compatible with `uint64_t`, and Kotlin's `Long` maps to
+`jlong` (64-bit on every Android ABI), so the job id survives the round trip
+unchanged. The symbols are found with `dlsym`, so a name mismatch would be
+reported as "does not export the expected Aether FFI" rather than crashing.
+
+**Replies are byte arrays, not Java Strings.** Aether's replies are Rust
+`String`s — standard UTF-8. `NewStringUTF()` does *not* take standard UTF-8: it
+expects the JNI "modified UTF-8", in which a code point outside the Basic
+Multilingual Plane is encoded as a six-byte surrogate pair instead of the
+standard four-byte sequence, so a standard four-byte sequence would be
+mangled. The shim therefore returns the raw UTF-8 bytes as a `jbyteArray` and
+the Kotlin side decodes them with `String(bytes, Charsets.UTF_8)` — exact for
+every input. The same applies in the other direction: the argument list is
+passed in as UTF-8 bytes rather than through `GetStringUTFChars()`, which would
+apply the modified-UTF-8 conversion to the caller's string.
+
+**Memory ownership.** Every string returned by Aether is owned by Rust and must
+be released with `aether_string_free()`. The shim copies it into a Java byte
+array first and frees the original on every path, exactly once. A `NULL` reply
+is not freed (upstream never returns one) and is reported as "Aether returned
+no reply". `aether_string_free(NULL)` is safe upstream as well (it checks for
+null itself).
+
+**It loads Aether at runtime instead of linking it.** `libaether.so` is opened
+with `dlopen("libaether.so", RTLD_NOW | RTLD_LOCAL)` and the six entry points
+are resolved with `dlsym()` on the first use (guarded by `pthread_once`). Three
+reasons:
+
+1. **The optional backend can never break the app's build.** Unbar's own
+   ndk-build runs at `APP_PLATFORM := android-21`; Aether is built at the app's
+   own minimum API level (see [§6.3](#63-api-level)). ndk-build refuses to
+   link a prebuilt that was built for a newer API level than `APP_PLATFORM`, so
+   a link-time dependency would tie the two levels together and a mismatch could
+   fail the build of the whole APK — including the DNS backend. With `dlopen()`
+   the app's native build never mentions Aether at all.
+2. **Old devices fail cleanly.** A library that needs a newer Android than the
+   device runs cannot be loaded by the Android linker at all. `dlopen()` fails,
+   the shim answers every call with `{"ok":false,"error":"…"}`, and the app
+   reports the backend as unavailable instead of crashing.
+3. **A mismatched library is reported, not fatal.** If the library does not
+   export the expected entry points, the shim says so instead of failing to
+   load.
+
+`AetherBackend.isAvailable()` therefore checks two things: that the shim
+(`libaether-jni.so`) loaded, and that `libaether.so` was found and exposes the
+expected FFI (`nativeLibraryPresent()`).
+
+The Kotlin side is `AetherNative` (an `external` object in
+`AetherBackend.kt`), so the JNI symbol names are the simple
+`Java_com_breakthebarriers_unbar_tunnel_AetherNative_*` form.
+
+### 4.3 The arguments Unbar passes
+
+`AetherBackend.start()` starts Aether with exactly these arguments (all of
+them verified against the pinned upstream revision's CLI parser):
+
+```
+--masque                 use MASQUE (the default protocol)
+--h3                     HTTP/3 (QUIC) for the MASQUE transport, named
+                         explicitly so Aether never asks which one to use
+--scan balanced          the default scan mode (collect a few, keep the fastest)
+-4                       IPv4 only
+--bind 127.0.0.1:<port>  the loopback SOCKS5 listener
+--config <filesDir>/aether/aether.toml
+--quick-reconnect        reuse the last known working gateway
+--log-level info|debug   info, or debug when diagnostic logs are on
+```
+
+No flag is invented: every one of them exists in the upstream `--help` text
+(`aether/src/cli.rs`). Aether itself warns when `--bind` is not a loopback
+address — Unbar always binds `127.0.0.1`.
+
+**Why every flag is given explicitly.** Aether's CLI maps each flag to an
+environment variable of its own (`--bind` → `AETHER_SOCKS`, `--config` →
+`AETHER_CONFIG`, `--masque` → `AETHER_PROTOCOL`, `--scan` → `AETHER_SCAN`,
+`-4` → `AETHER_IP=v4`, `--quick-reconnect` → `AETHER_QUICK_RECONNECT=1`,
+`--log-level` → `AETHER_LOG_LEVEL`, `--h3` → `AETHER_MASQUE_HTTP2=0`). Aether
+asks a question only when the matching variable is unset. Those questions are
+read from stdin, and `prompt_line()` skips them when stdin is not a terminal —
+which is the case on Android — but then the *default* is used silently.
+Naming every choice makes the run deterministic and prompt-free.
+
+`--h3` in particular: without it Aether asks "HTTP/3 (QUIC) or HTTP/2 (TCP)?"
+(`select_masque_transport()`), and with `--h3` the choice is HTTP/3.
+A network that blocks UDP/443 needs the other transport: replace `--h3` with
+`--h2` in `AetherBackend.kt` (one line). Aether has no automatic fallback
+between the two.
+
+### 4.4 Configuration and identity
+
+* The base config path is `<filesDir>/aether/aether.toml`.
+* Aether derives the MASQUE identity as `<config>-masque.toml`
+  (`aether-masque.toml` here) and the "last connection" file separately, as
+  `<config>-masque-lastconn.toml` (`aether-masque-lastconn.toml`).
+* The directory is never cleared by Unbar, so the **same anonymous WARP
+  identity is reused across reconnects and app restarts**. The first connect
+  registers a new identity (this is the slow part — the readiness timeout is
+  180 s).
+* Unbar never reads or writes Aether's config files itself; Aether owns them.
+
+### 4.5 Readiness, health and shutdown
+
+* **Readiness:** Aether binds its SOCKS5 port early, but only *serves* it once
+  the tunnel is up (`Listeners::bind` only binds; `serve()` runs inside
+  `run_masque`/`run_wireguard`, after the data-plane validation has passed).
+  A completed SOCKS5 greeting is therefore a real readiness signal, and that
+  is what `AetherBackend.start()` waits for.
+* **Health:** a real SOCKS5 `CONNECT` to `1.1.1.1:443` through Aether, with
+  the round-trip time as the latency. Aether answers the `CONNECT` only after
+  the tunnel actually carried the TCP connection (`reply_bound()` is sent
+  after `stack.open_tcp()` succeeds), so a `05 00` reply is a genuine
+  end-to-end signal, not a local acknowledgement. The watchdog tears the
+  tunnel down only after **two consecutive failures** (a single failure is
+  re-tested after 5 s), exactly like the DNS backend's watchdog.
+* **Reconnect, twice over:** Aether has its *own* reconnect loop — `run_masque`
+  rescans and redials when the tunnel drops, and `--quick-reconnect` makes it
+  try the last known-good gateway first. Unbar's watchdog is the outer
+  fallback: it fires only when two consecutive probes through Aether fail,
+  i.e. when Aether's own recovery did not get the tunnel back.
+* **Shutdown:** `aether_job_cancel` → poll until the job reports `done` (max
+  3 s) → `aether_job_free`. These are blocking native calls, so they run on a
+  dedicated daemon thread (`aether-stop`) and are waited on with a hard
+  deadline, like the existing bridge/Go stops.
+* **One job at a time.** Upstream's `aether_core_start` does *not* stop a
+  running job — every call creates a new job id — and Aether's settings are a
+  process-global map that `run_with()` clears when it returns. Two Aether jobs
+  running at once would fight over that global state. `AetherBackend.start()`
+  therefore stops a previous job first (`if (jobId != 0L) stop()`), and the
+  service single-flights connects on top of that.
+
+### 4.6 MTU
+
+Aether carries the tunnel in its own userspace network stack, and that stack's
+MTU is **1280** on the default HTTP/3 transport (`TUNNEL_MTU` in
+`aether/src/modes/mod.rs`; the HTTP/2 transport uses 1500, and the HTTP/3
+ceiling is 1300 = `MAX_DATAGRAM_SIZE - 50`).
+
+Unbar's TUN can be set to 1280/1400/1500. A TUN MTU above Aether's inner MTU
+would hand Aether segments its stack cannot carry, so the **Aether backend
+caps the TUN and the bridge at 1280** (`AETHER_MAX_TUNNEL_MTU` in
+`UnbarVpnService`) and logs the cap. The DNS backend is unaffected and keeps
+the user's MTU exactly as before.
+
+---
+
+## 5. Files
+
+### Added
+
+| File | Purpose |
+|---|---|
+| `android/app/src/main/java/com/breakthebarriers/unbar/tunnel/AetherBackend.kt` | The whole Aether-specific logic: library load, start/readiness, stop, health probe, stats, the JNI surface. |
+| `android/app/src/main/cpp/aether_jni.c` | JNI shim over Aether's C FFI. |
+| `scripts/build-aether-android.sh` | Builds `libaether.so` for the three ABIs from the pinned upstream revision. |
+| `AETHER_INTEGRATION.md` | This document. |
+
+### Modified
+
+| File | Change |
+|---|---|
+| `.../model/UnbarModels.kt` | `VpnBackend` enum, `AppSettings.vpnBackend`, `TunnelUiSnapshot.backend`. |
+| `.../data/datastore/SettingsRepository.kt` | `vpn_backend` key + `setVpnBackend()`. |
+| `.../data/tunnel/TunnelManager.kt` | Backend-aware `markConnecting`/`markConnected`, a separate Aether stats loop, backend-aware `applyLiveSettings`. |
+| `.../tunnel/HevSocks5Tunnel.kt` | `udpMode`, `rejectQuic`, `rejectNonDnsUdp` (defaults keep the DNS path byte-for-byte identical). |
+| `.../service/UnbarVpnService.kt` | Backend dispatch for start/stop/teardown/reconnect, the Aether watchdog, nullable server handling. |
+| `.../ui/MainViewModel.kt` | `setVpnBackend()`, `aetherAvailable` (is the native library packaged?). |
+| `.../ui/screens/SettingsScreen.kt` | The backend chips in Settings → Connection. |
+| `.../ui/UnbarApp.kt` | Wiring of the two new callbacks. |
+| `.../UnbarApplication.kt` | `AetherBackend.logSink` → the in-app log. |
+| `android/app/src/main/res/values/strings.xml`, `values-fa/strings.xml` | The new labels (English + Persian). |
+| `android/app/src/main/cpp/Android.mk` | The unconditional `aether-jni` module (the Aether library itself is opened with `dlopen`, never linked). |
+| `android/app/build.gradle.kts` | One safety net only: `packaging { jniLibs { pickFirsts += "**/libc++_shared.so" } }` (the script may copy the NDK's C++ runtime next to `libaether.so`; the app's own native build uses `APP_STL := none`). The library itself needs no Gradle change — `src/main/jniLibs/` is the standard source set. |
+| `.github/workflows/build.yml` | The Aether build steps in the debug and release jobs, the APK-content check, and the variant-named artifacts. |
+| `.gitignore` | `android/app/src/main/jniLibs/` and `.aether-build/` (the built libraries are never committed). |
+| `THIRD_PARTY.md` | Aether + its dependency licenses and the AGPL obligation. |
+| `README.md` (EN + FA) | The optional Aether backend and its API-level scheme. |
+
+---
+
+## 6. Native build
+
+### 6.1 What is built, and where it ends up
+
+* **Aether** → `libaether.so`, a Rust `cdylib`, for `arm64-v8a`,
+  `armeabi-v7a` and `x86_64` (the same three ABIs Unbar already ships).
+  It is **not** part of the source tree: CI builds it from the pinned
+  upstream revision and drops it into `src/main/jniLibs/<abi>/`.
+* **The JNI shim** → `libaether-jni.so`, built by `ndk-build` from
+  `Android.mk` (pure C, `APP_STL := none`). It is small and is **always**
+  built.
+
+**The packaging chain, end to end:**
+
+```
+scripts/build-aether-android.sh
+        │  cp target-api<level>/<triple>/release/libaether.so
+        ▼
+android/app/src/main/jniLibs/<abi>/libaether.so     ← the standard AGP
+        │                                              jniLibs source set
+        │  (AGP picks it up automatically; the `splits.abi`
+        │   block filters it per ABI)
+        ▼
+lib/<abi>/libaether.so inside the APK
+        │
+        ▼
+dlopen("libaether.so") at runtime, inside the app's own namespace
+```
+
+* The script writes to `android/app/src/main/jniLibs/<abi>/libaether.so`
+  (`AETHER_OUT_DIR`, default `<repo>/android/app/src/main/jniLibs`, absolute).
+  That is the standard AGP `jniLibs` source set, so **no Gradle change is
+  needed to package it** — and `build.gradle.kts` only adds one safety net
+  (`packaging { jniLibs { pickFirsts += "**/libc++_shared.so" } }`), because the
+  script may copy the NDK's C++ runtime next to the library and the app's own
+  native build uses `APP_STL := none` (no libc++ of its own).
+* `android/app/build.gradle.kts` enables `splits.abi` for exactly the three
+  ABIs above, so each per-ABI APK carries only its own `lib/<abi>/` directory
+  and the universal APK carries all three. The CI job checks the APK
+  contents itself (see [§7](#7-ci-github-actions)) — a library that sits in
+  `jniLibs/` but is missing from the APK would otherwise go unnoticed.
+* The two builds are completely independent. `Android.mk` declares only the
+  `aether-jni` module — there is no `PREBUILT_SHARED_LIBRARY` for
+  `libaether.so` and no `LOCAL_SHARED_LIBRARIES := aether`, so nothing in the
+  app's native build depends on Aether existing. The shim finds the library at
+  runtime with `dlopen("libaether.so", …)` (see [§4.2](#42-the-jni-shim)).
+
+The consequences:
+
+* A build **without** `libaether.so` (a local build, or a CI run where the
+  Aether step failed) compiles exactly as before and simply has no Aether
+  backend; the Kotlin side reports "not available on this device" instead of
+  crashing.
+* A build **with** `libaether.so` picks it up automatically: `libaether.so` is
+  packaged as a normal `jniLibs` entry and the Android linker resolves the
+  bare name inside the app's own native library namespace.
+* A device that is too old for the library's API level simply fails the
+  `dlopen` and is reported the same way as a missing library.
+
+### 6.2 `scripts/build-aether-android.sh`
+
+The script follows **Aether's own Android recipe** (its
+`.github/workflows/release.yml`):
+
+* fetch the pinned revision `ef06971101ba3d4b30f0bb317a2bba81c9b55ca2`
+  (shallow fetch of that exact commit; the whole repository is needed because
+  `aether/Cargo.toml` refers to `../quiche/quiche` by path),
+* `rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android`,
+* `cargo install cargo-ndk --locked` (only if it is not already installed),
+* for each ABI: `BORING_BSSL_RUST_CPPLIB_<triple>=static:-bundle=c++`
+  `cargo ndk -t <abi> --platform <level> build --release --lib`,
+* copy `target-api<level>/<triple>/release/libaether.so` to
+  `android/app/src/main/jniLibs/<abi>/`,
+* verify: the six FFI symbols are exported, `libc++_shared.so` is **not**
+  needed (BoringSSL's C++ runtime is linked statically; if it is needed
+  anyway, the NDK's `libc++_shared.so` is copied next to it), the LOAD
+  segments are 16 KB aligned, and the API level recorded in the ELF matches
+  the level the ABI was built for.
+
+The `tor` feature is deliberately **not** enabled: Unbar only needs the WARP
+client, and the feature would pull in the whole Tor stack.
+
+**The API level is per ABI, with a fallback** (see [§6.3](#63-api-level)):
+the script first tries the *preferred* level (the app's own `minSdk`, 21) and
+retries the **same ABI** at the *fallback* level (29, upstream's own level) if
+the first attempt fails. Each level gets **its own cargo target directory**
+(`target-api<level>`), so a retry can never pick up objects that were compiled
+for the other level. The cargo exit status is checked explicitly — a failing
+build must not be mistaken for a success that reused an older artifact.
+
+**A build-info file** is written to `$AETHER_WORK_DIR/aether-build-info.txt`
+(default `<work dir>/aether-build-info.txt`) with the resolved upstream
+revision, the preferred and fallback levels, the level that was actually used
+per ABI, and whether the fallback was used at all:
+
+```
+aether_commit=ef06971101ba3d4b30f0bb317a2bba81c9b55ca2
+aether_preferred_api_level=21
+aether_fallback_api_level=29
+abi_arm64-v8a=21
+abi_armeabi-v7a=21
+abi_x86_64=21
+aether_used_fallback_api_level=0
+```
+
+Usage:
+
+```bash
+ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018 scripts/build-aether-android.sh
+```
+
+Environment knobs: `AETHER_REPO`, `AETHER_COMMIT`, `AETHER_API_LEVEL`,
+`AETHER_API_LEVEL_FALLBACK`, `AETHER_ABIS`, `AETHER_OUT_DIR`,
+`AETHER_WORK_DIR`, `AETHER_BUILD_INFO`, `AETHER_NDK_VERSION`,
+`ANDROID_NDK_HOME`.
+
+`AETHER_OUT_DIR` defaults to `<repo>/android/app/src/main/jniLibs` and is
+resolved to an **absolute** path, so the script can be run from anywhere.
+
+`AETHER_WORK_DIR` is the scratch directory that holds the fetched checkout and
+the cargo target directories. It defaults to `$RUNNER_TEMP/aether-build` in CI
+and to `./.aether-build` locally. CI overrides it with
+`${{ github.workspace }}/.aether-build` so that the target directories sit at a
+stable path that the Rust build cache can restore into (see
+[§7](#7-ci-github-actions)).
+
+### 6.3 API level
+
+Unbar's app supports **API 21** (`minSdk = 21` in
+`android/app/build.gradle.kts`) and its own ndk-build application runs at
+`APP_PLATFORM := android-21`.
+
+The Aether library is built at **the app's own minimum API level first**:
+
+| Setting | Value | Why |
+|---|---|---|
+| `AETHER_API_LEVEL` (preferred) | **21** | The library then matches the APK exactly and the Aether backend loads on **every** device Unbar supports. |
+| `AETHER_API_LEVEL_FALLBACK` | **29** | The level upstream Aether itself uses for its Android builds (its `.github/workflows/release.yml` builds the Android targets with `cargo ndk … --platform 29`). Used **only** for an ABI whose API-21 build fails. |
+
+**The fallback is per ABI.** Upstream Aether is only known to build at API 29;
+whether its dependency tree still compiles at API 21 is not known (and has not
+been tested — see [§9](#9-limitations)). The script therefore tries API 21
+first and, for that ABI alone, retries at API 29. The result of every ABI is
+recorded in the build-info file (§6.2), and the CI log prints it.
+
+**Why the levels may differ safely.** The JNI shim does **not** link against
+`libaether.so`:
+
+* the app's native build never mentions the library, so ndk-build has no
+  prebuilt to validate and no API-level rule to trip over;
+* at runtime the Android linker refuses to load a library built for a newer
+  Android than the device runs — `dlopen` then fails, the shim answers every
+  call with an error, and the app reports the Aether backend as unavailable.
+
+**Practical consequence.**
+
+* If **all three ABIs build at API 21** (the expected case), the Aether
+  backend works on every device Unbar supports — Android 5.0 and newer.
+* If an ABI falls back to **API 29**, the Aether backend is unavailable on
+  devices older than **Android 10** *for that ABI*. On those devices the chip
+  reports "not available on this device"; the DNS backend is unaffected.
+* The Aether backend is never *silently* unavailable: the fallback is visible
+  in the CI log (`WARNING: at least one ABI was built for API 29 instead of
+  21`) and in the build-info file.
+
+The build script prints the API level recorded in each ELF (`readelf -n`) and
+warns when it does not match the level that ABI was built for.
+
+---
+
+## 7. CI (GitHub Actions)
+
+### 7.1 The exact workflow
+
+File: `.github/workflows/build.yml`. Triggers: `push` to `main`, `push` of a
+`v*` tag, `pull_request` to `main`, and `workflow_dispatch`.
+
+Three jobs, each with its own gate:
+
+| Job | Condition (verbatim) | Runs for |
+|---|---|---|
+| `android` | `github.event_name == 'workflow_dispatch' \|\| (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main') \|\| (github.event_name == 'push' && github.ref == 'refs/heads/main')` | Pushes to `main`; **pull requests targeting `main`**; **manual runs from any branch or tag**. |
+| `ios` | `github.ref == 'refs/heads/main'` | Pushes to `main` only. (Unchanged — macOS runners cost 10× Linux, so this job deliberately stays off pull requests.) |
+| `release` | `startsWith(github.ref, 'refs/tags/v')` | **Version tags only.** |
+
+**Why the `android` condition is written that way.**
+
+* The `pull_request` case needs its own test. On a `pull_request` event
+  `github.ref` is `refs/pull/<n>/merge`, **never** `refs/heads/main`, so the
+  old `github.ref == 'refs/heads/main'` test silently skipped every pull
+  request. The pull request's **base** branch
+  (`github.event.pull_request.base.ref`) is checked instead.
+* `github.event_name == 'push' && github.ref == 'refs/heads/main'` keeps a
+  **tag push** out of the debug job: on a tag, `github.ref` is
+  `refs/tags/v…`, so the condition is false and only the `release` job runs.
+* `github.event_name == 'workflow_dispatch'` allows a manual run from **any**
+  branch — including a feature branch that was never pushed.
+
+**The resulting matrix** (every combination, verified against the expression
+above):
+
+| Event | `android` | `ios` | `release` |
+|---|---|---|---|
+| Push to `main` | ✅ | ✅ | — |
+| Push to a feature branch | — (workflow not triggered) | — | — |
+| Push of tag `v1.0.0` | — | — | ✅ |
+| Pull request targeting `main` | ✅ | — | — |
+| Pull request targeting another branch | — (workflow not triggered) | — | — |
+| `workflow_dispatch` on `main` | ✅ | ✅ | — |
+| `workflow_dispatch` on a feature branch | ✅ | — | — |
+| `workflow_dispatch` on tag `v2.0.0` | ✅ | — | ✅ |
+
+**A pull request can never create a GitHub Release.** Two independent
+guarantees:
+
+1. the `release` job's gate (`startsWith(github.ref, 'refs/tags/v')`) is false
+   for every pull request, because `github.ref` is `refs/pull/<n>/merge`;
+2. the `android` job declares `permissions: { contents: read }`, so it has no
+   token permission to write a release even if a step were added by mistake.
+
+**A pull request from a fork has no access to repository secrets.** The debug
+keystore is therefore optional in the `android` job: when
+`UNBAR_DEBUG_KEYSTORE_BASE64` is missing, the step emits a warning and the
+build continues with Gradle's auto-generated debug keystore
+(`build.gradle.kts` only uses the restored file when it exists). The cost is
+that such an APK has a different signature than one installed from a
+main-branch build, so it cannot be installed over it without uninstalling
+first. The `release` job is unaffected — it is tag-only and the release
+keystore secret is always present there.
+
+**Both Android jobs run the Aether build strictly before Gradle.** The order in
+each job is:
+
+```
+1. Check out
+2. Set up JDK 17
+3. Set up Go
+4. Install gomobile
+5. Build the shared core (.aar)          ← the Go DNS backend
+6. Restore the debug/release keystore
+7. Install the Android NDK (Aether build)
+8. Install Rust (Aether build)
+9. Install the native build tools (Aether build)
+10. Restore the Rust build cache (Aether)
+11. Build the Aether backend (optional)   ← writes src/main/jniLibs/<abi>/
+12. Save the Rust build cache (Aether)
+13. Build debug APK / Build signed release APK   ← Gradle packages libaether.so
+14. Check the Aether backend in the APK    ← inspects the finished APK
+15. Upload debug APK / Create GitHub Release
+```
+
+Step 11 runs **before** step 13, so Gradle sees the library in the `jniLibs`
+source set and packages it. The Aether-relevant steps are exactly:
+
+```yaml
+      - name: Install the Android NDK (Aether build)
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: 27.2.12479018
+
+      - name: Install Rust (Aether build)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install the native build tools (Aether build)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev cmake ninja-build
+          mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git"
+
+      - name: Restore the Rust build cache (Aether)
+        id: aether-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ github.workspace }}/.aether-build/aether/aether/target-api*
+          key: aether-rust-${{ env.AETHER_COMMIT }}-api${{ env.AETHER_API_LEVEL }}-${{ runner.os }}
+          restore-keys: |
+            aether-rust-${{ env.AETHER_COMMIT }}-api${{ env.AETHER_API_LEVEL }}-${{ runner.os }}-
+
+      - name: Build the Aether backend (optional)
+        id: aether-build
+        continue-on-error: true
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          AETHER_COMMIT: ${{ env.AETHER_COMMIT }}
+          AETHER_API_LEVEL: ${{ env.AETHER_API_LEVEL }}
+          AETHER_API_LEVEL_FALLBACK: ${{ env.AETHER_API_LEVEL_FALLBACK }}
+          AETHER_WORK_DIR: ${{ github.workspace }}/.aether-build
+        run: bash scripts/build-aether-android.sh
+
+      - name: Save the Rust build cache (Aether)
+        if: steps.aether-build.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ github.workspace }}/.aether-build/aether/aether/target-api*
+          key: aether-rust-${{ env.AETHER_COMMIT }}-api${{ env.AETHER_API_LEVEL }}-${{ runner.os }}-${{ hashFiles('scripts/build-aether-android.sh') }}
+```
+
+Job-level environment (identical in both Android jobs):
+
+```yaml
+    env:
+      AETHER_COMMIT: ef06971101ba3d4b30f0bb317a2bba81c9b55ca2
+      AETHER_API_LEVEL: "21"
+      AETHER_API_LEVEL_FALLBACK: "29"
+```
+
+### 7.2 The APK-content check (step 14)
+
+The library only counts as shipped when it is really **inside** the APK, so the
+job inspects the finished file instead of trusting the build script:
+
+```yaml
+      - name: Check the Aether backend in the APK
+        id: aether-check
+        run: |
+          set -u
+          DIR=android/app/build/outputs/apk/debug      # .../release in the release job
+          UNIVERSAL="$DIR/app-universal-debug.apk"
+          test -f "$UNIVERSAL" || { echo "::error::$UNIVERSAL is missing"; exit 1; }
+          COUNT="$(unzip -l "$UNIVERSAL" | grep -c 'lib/[^/]*/libaether\.so' || true)"
+          echo "libaether.so entries in the universal APK: $COUNT"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "variant=dns-only" >> "$GITHUB_OUTPUT"
+            echo "::warning::The Aether backend is not in this APK; it ships the Unbar DNS backend only."
+          elif [ "$COUNT" -eq 3 ]; then
+            for abi in arm64-v8a armeabi-v7a x86_64; do
+              test -f "$DIR/app-$abi-debug.apk" || { echo "::error::the $abi APK is missing"; exit 1; }
+              unzip -l "$DIR/app-$abi-debug.apk" | grep -q "lib/$abi/libaether\.so" \
+                || { echo "::error::the $abi APK has no libaether.so"; exit 1; }
+            done
+            echo "variant=aether" >> "$GITHUB_OUTPUT"
+            echo "Aether backend: built and packaged into the APK"
+          else
+            echo "::error::the universal APK carries $COUNT libaether.so entries (expected 0 or 3)"
+            exit 1
+          fi
+```
+
+Three outcomes:
+
+| `libaether.so` entries in the universal APK | Result |
+|---|---|
+| **0** | The APK is a **DNS-only** build. A warning is emitted and the artifact is labelled `dns-only`. |
+| **3** (all ABIs) | The APK is an **Aether-enabled** build; each per-ABI APK is checked too. The artifact is labelled `aether`. |
+| **1 or 2** (partial) | **Hard error** — the job fails. A half-built Aether backend must never be published. |
+
+The `variant` output is what names the artifact, so the label can never
+disagree with the APK's contents.
+
+### 7.3 Artifact and asset names
+
+**Debug (workflow artifact, job `android`)** — the universal debug APK:
+
+| Variant | Artifact name | File |
+|---|---|---|
+| Aether enabled | `unbar-debug-apk-aether` | `app-universal-debug.apk` |
+| DNS only | `unbar-debug-apk-dns-only` | `app-universal-debug.apk` |
+
+**Release (GitHub release assets, job `release`)** — for the tag `v1.2.3`
+(`VERSION` = `1.2.3`):
+
+| Variant | Asset names |
+|---|---|
+| Aether enabled | `Unbar-1.2.3-universal-aether.apk`, `Unbar-1.2.3-arm64-v8a-aether.apk`, `Unbar-1.2.3-armeabi-v7a-aether.apk`, `Unbar-1.2.3-x86_64-aether.apk` |
+| DNS only | `Unbar-1.2.3-universal-dns-only.apk`, `Unbar-1.2.3-arm64-v8a-dns-only.apk`, `Unbar-1.2.3-armeabi-v7a-dns-only.apk`, `Unbar-1.2.3-x86_64-dns-only.apk` |
+
+The release notes differ per variant and state the licence that applies to
+that artifact (AGPL-3.0 for the Aether-enabled APK, GPL-3.0 for the DNS-only
+one) — see [§10](#10-license-obligations-important).
+
+### 7.4 Requirements and notes
+
+* The NDK is installed **before** the Aether build (Gradle installs its own
+  NDK far too late for a Cargo build). The version is the same as
+  `ndkVersion` in `android/app/build.gradle.kts`.
+* `clang` + `libclang-dev` are required: `boring-sys` runs bindgen over the
+  BoringSSL headers.
+* `cmake` and `ninja` are required: `boring-sys` builds BoringSSL with CMake
+  and the NDK toolchain.
+* The build step is **`continue-on-error: true` on purpose**: the DNS backend
+  does not depend on Aether, so a broken Aether build must not block the
+  release of the existing app. The *label* of the artifact is decided later,
+  by the APK-content check (§7.2) — never by the build step's exit status.
+* The Rust build is expensive (BoringSSL and quiche are compiled from source,
+  for three ABIs), so the cargo registry and the cargo target directories are
+  cached. **Restore and save are two separate actions on purpose:** the
+  standalone `actions/cache/save` is an ordinary step with no post-step, so a
+  cache problem can never fail the job that builds the DNS backend. Both cache
+  steps are `continue-on-error: true`, and the save only runs after a
+  successful Aether build (a failed one would store half-written artifacts).
+* The cache key contains the pinned Aether revision, the API level and a hash
+  of the build script, so a change to the recipe starts a fresh cache. The
+  cached path uses the glob `target-api*`, which covers both the preferred and
+  the fallback target directory.
+* `libaether.so` is **not** committed: `android/app/src/main/jniLibs/` is
+  git-ignored, the scratch checkout (`.aether-build/`) is git-ignored too, and
+  the built library lives only in the CI workspace.
+
+---
+
+## 8. Security notes
+
+* **Aether's SOCKS5 has no authentication.** Unbar therefore binds it to
+  `127.0.0.1` only, in both VPN and SOCKS mode. It is never exposed to the
+  LAN or to another device. In SOCKS mode the user's SOCKS credentials cannot
+  be applied to it; the app says so in the log instead of pretending.
+* Unbar's own `VpnService` rules are unchanged: Unbar itself is always
+  excluded from the TUN, so the app's own control traffic never loops.
+* The per-app routing (`All except selected` / `Only selected`) is enforced by
+  Android, not by Aether, so it works the same with the Aether backend.
+* Aether's identity file (`aether-masque.toml`) contains the WARP private key
+  material. It lives in the app's private `filesDir` and is never exported.
+* Aether's own logs go to stderr (logcat) through `env_logger`; Unbar's
+  in-app log only carries Unbar's own lifecycle messages (see the
+  limitations).
+
+---
+
+## 9. Limitations
+
+| Area | Limitation |
+|---|---|
+| Exit IP | Aether's FFI exposes no exit address. The status card's IP field stays blank with the Aether backend. |
+| Byte counters | The Aether FFI has no counters. In VPN mode the hev bridge's `tx/rx` are used (real traffic totals); in SOCKS mode there is no TUN and no counters, so the totals stay 0. |
+| Aether logs | Aether logs through `env_logger`/stderr (logcat under the `Aether`/`aether` tags), not through Unbar's `LogStore`. Only Unbar's own lifecycle lines appear on the Logs screen. |
+| Go-only features | Resolver discovery, the resolver pool, the quality score, dial-error diagnostics, per-path stats and the bandwidth limit are properties of the Go core and do not exist with Aether. `TunnelManager.applyLiveSettings()` says so in the log instead of pretending to apply them. |
+| QUIC / HTTP-2 | Aether's MASQUE transport is HTTP/3 (QUIC) by default (`--h3`). On a network that blocks UDP/443, `--h2` (HTTP/2 over TCP) is the upstream fallback — but Aether has no automatic fallback between the two, so `--h2` has to be chosen in `AetherBackend.kt` (one line). This is a runtime tuning decision and is not switched on by default. |
+| MTU | Aether's inner stack carries 1280 bytes on HTTP/3, so the TUN and the bridge are capped at 1280 when the Aether backend is selected. The DNS backend keeps the user's MTU. |
+| Fragmentation | Aether's `--fragment` (TLS ClientHello fragmentation, aimed at networks that reset the WARP API's SNI) is not enabled by default. |
+| Android only | The iOS app is untouched; Aether is Android-only. |
+| Android version | The Aether backend needs the API level the library was built for. The library is built for the app's own minimum (**API 21**) whenever that compiles, so the backend works on every device Unbar supports. If an ABI falls back to **API 29** (upstream's own level — see [§6.3](#63-api-level)), the backend is unavailable on devices older than **Android 10** for that ABI; the chip then reports "not available on this device" and the DNS backend is unaffected. |
+| API-21 build unverified | Whether upstream Aether's dependency tree compiles at API 21 is **not known** — upstream only ships an API-29 recipe, and nothing has been compiled here. The per-ABI fallback to API 29 covers that case, and the build-info file records which level each ABI actually got. |
+| First connect | The first Aether connect registers a WARP identity; it can take a while (the readiness timeout is 180 s). |
+| No WireGuard mode | Only MASQUE is used (`--masque`); classic WireGuard (`--wg`) is not exposed in the UI. |
+
+---
+
+## 10. License obligations (important)
+
+* **Aether is AGPL-3.0-only.** Unbar is GPL-3.0. An APK that contains
+  `libaether.so` is a **combined work** of the two, and the AGPL-3.0 is the
+  only licence of the two that can be used for it: AGPL-3.0 is GPL-3.0 plus
+  the network-use clause of section 13, so a GPL-3.0-only grant cannot satisfy
+  section 13 for a program that is used over a network.
+* A distributor of such an APK therefore has to meet the AGPL-3.0 conditions,
+  which include:
+  * offering the **complete corresponding source** of the combined work (Unbar +
+    Aether at the pinned revision + the build scripts that produce the
+    binary),
+  * keeping every copyright and licence notice,
+  * marking the changes made to Aether (Unbar's changes are limited to the JNI
+    shim and the CLI arguments; Aether itself is not patched).
+* `THIRD_PARTY.md` lists Aether and the licenses of the crates it links
+  (quiche: BSD-2-Clause, BoringSSL: ISC/OpenSSL, Boringtun: BSD-3-Clause,
+  ring: ISC/MIT/Apache-2.0, the Rust standard library: Apache-2.0/MIT).
+  Aether's own generated `THIRD-PARTY-NOTICES.txt` should be shipped with a
+  release.
+* If the Aether backend is ever removed from a build, that build goes back to
+  GPL-3.0-only terms — which is why the CI artifacts are named after the
+  variant they contain (`…-aether.apk` vs `…-dns-only.apk`) and why the
+  release notes state the applicable licence for each variant.
+
+> **This section states the licences' terms, it is not legal advice.** The
+> conclusions above are a reading of the AGPL-3.0 and GPL-3.0 texts by a
+> developer, not by a lawyer. Before publishing an Aether-enabled APK, have a
+> qualified lawyer confirm that the distribution satisfies the AGPL-3.0
+> (in particular the "complete corresponding source" obligation and how the
+> pinned Aether revision is to be offered).
+
+---
+
+## 11. Verification checklist (to run on a device / in CI)
+
+Nothing below has been executed yet — it is the checklist for the first CI
+build and the first device test. **No build, install, run or measurement has
+been performed locally or remotely for this integration.**
+
+1. **CI:** the "Build the Aether backend (optional)" step succeeds, and
+   `android/app/src/main/jniLibs/<abi>/libaether.so` exists for all three
+   ABIs; `readelf -d` shows no `libc++_shared.so` (or the NDK's copy was
+   shipped next to it).
+2. **CI:** the build-info file
+   `${{ github.workspace }}/.aether-build/aether-build-info.txt` names the
+   Aether revision, the preferred/fallback API levels, the level used per
+   ABI, and whether the fallback was used. Note the level in the log.
+3. **CI (APK content):** the "Check the Aether backend in the APK" step
+   reports **3** `libaether.so` entries in the universal APK and finds
+   `lib/<abi>/libaether.so` in each per-ABI APK → the artifact is named
+   `…-aether`. It reports **0** → the artifact is named `…-dns-only`. It must
+   never report 1 or 2 (that fails the job).
+4. **CI (fallback path):** the artifact must be labelled from the APK's
+   contents, never from the Aether build step's exit status — a failed Aether
+   build with a successful Gradle build must produce a `…-dns-only` artifact.
+5. **CI (DNS-only regression):** the app still builds and the APK is usable
+   when the Aether step is skipped or fails.
+6. **CI (pull request):** a pull request targeting `main` runs the
+   "Android (debug APK)" job — including the Aether build and the APK-content
+   check — and **does not** run the "Release (signed APK)" job, so no GitHub
+   Release can be created from a pull request. A pull request from a fork
+   shows the warning that the debug keystore secret is unavailable and falls
+   back to Gradle's auto-generated debug keystore.
+7. **CI (manual run):** `workflow_dispatch` from any branch runs the debug
+   job; from a `v*` tag it runs the debug job *and* the release job.
+8. **Device (DNS backend):** connect, browse, disconnect — identical to
+   before the change (this is the regression that matters most).
+9. **Device (Aether, VPN mode):** Settings → Connection → *Aether (WARP)* →
+   connect. The first connect registers an identity (slow); the next ones are
+   fast. Check that the status card says *connected*, that the latency is
+   shown, and that traffic flows (the notification's speeds move in VPN mode).
+10. **Device (Aether, SOCKS mode):** connect and check that a client can reach
+    the internet through `127.0.0.1:<port>`; confirm that the log warns when
+    SOCKS credentials are configured.
+11. **Device (availability):** on an APK built without Aether, and on a device
+    older than the library's API level, the Aether chip reports "not available
+    on this device" and the DNS backend still connects.
+12. **Device:** pull the plug (airplane mode) and restore the network — the
+    offline pause and the resume must work with the Aether backend.
+13. **Device:** kill the tunnel from the server side (or block the gateway) —
+    the watchdog must reconnect after two failed probes.
+14. **Device:** switch the backend while connected and reconnect — the old
+    backend must be torn down and the new one started.
+
+---
+
+## 12. Upstream
+
+* Repository: https://github.com/CluvexStudio/Aether
+* Pinned revision: `ef06971101ba3d4b30f0bb317a2bba81c9b55ca2` (2026-11-19)
+* License: AGPL-3.0-only
+* The upstream `aether` crate is version 2.4.0 and builds as
+  `lib`/`staticlib`/`cdylib`.

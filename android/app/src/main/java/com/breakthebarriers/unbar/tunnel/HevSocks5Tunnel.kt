@@ -105,6 +105,15 @@ object HevSocks5Tunnel {
      * @param logFilePath path for the bridge's own C log file (null = disabled);
      *   when set, the file is deleted first and a tailer feeds new lines
      *   into logSink
+     * @param udpMode how app UDP is carried: `"tcp"` (Unbar's FWD_UDP
+     *   extension to the Go core, the default) or `"udp"` (standard
+     *   SOCKS5 UDP ASSOCIATE, used by the Aether backend)
+     * @param rejectQuic answer QUIC (UDP/443) with ICMP Port
+     *   Unreachable so apps fall back to TCP. ON for the DNS backend
+     *   (its tunnel cannot carry UDP); OFF for Aether, which carries
+     *   real UDP.
+     * @param rejectNonDnsUdp answer non-DNS UDP with ICMP Port
+     *   Unreachable. ON for the DNS backend; OFF for Aether.
      * @return Result indicating success or failure
      */
     fun start(
@@ -116,7 +125,10 @@ object HevSocks5Tunnel {
         mtu: Int = 1400,
         ipv4Address: String = "10.0.0.2",
         ipv6Address: String = "fd00::1",
-        logFilePath: String? = null
+        logFilePath: String? = null,
+        udpMode: String = "tcp",
+        rejectQuic: Boolean = true,
+        rejectNonDnsUdp: Boolean = true
     ): Result<Unit> {
         if (!isLibraryLoaded) {
             logSink?.invoke(LogLevel.ERROR, "Bridge native library not loaded — cannot start tunnel")
@@ -159,16 +171,19 @@ object HevSocks5Tunnel {
             mtu = mtu,
             ipv4Address = ipv4Address,
             ipv6Address = ipv6Address,
-            logFilePath = logFilePath
+            logFilePath = logFilePath,
+            udpMode = udpMode
         )
 
         // Answer QUIC (UDP/443) and non-DNS UDP with ICMP Port
         // Unreachable so apps fall back to TCP immediately instead of
         // waiting out a UDP timeout (1.0.13, IPv6 in 1.0.37). Both
-        // rejections are ON: the tunnel cannot carry UDP at all, so a
-        // fast ICMP failure beats a silent drop for every UDP app.
-        nativeSetRejectQuic(true)
-        nativeSetRejectNonDnsUdp(true)
+        // rejections default to ON for the DNS backend, whose tunnel
+        // cannot carry UDP at all, so a fast ICMP failure beats a
+        // silent drop. The Aether backend passes false: its tunnel
+        // carries real UDP through SOCKS5 UDP ASSOCIATE.
+        nativeSetRejectQuic(rejectQuic)
+        nativeSetRejectNonDnsUdp(rejectNonDnsUdp)
 
         Log.i(TAG, "========================================")
         Log.i(TAG, "Starting the tunnel bridge")
@@ -364,7 +379,8 @@ object HevSocks5Tunnel {
         mtu: Int,
         ipv4Address: String,
         ipv6Address: String,
-        logFilePath: String? = null
+        logFilePath: String? = null,
+        udpMode: String = "tcp"
     ): String {
         val sb = StringBuilder()
 
@@ -381,15 +397,18 @@ object HevSocks5Tunnel {
         sb.appendLine("socks5:")
         sb.appendLine("  address: $socksAddress")
         sb.appendLine("  port: $socksPort")
-        // `udp: 'tcp'` (1.0.14): the bridge forwards app UDP (DNS) to the
-        // Go core as length-prefixed datagrams over this same TCP
-        // connection (FWD_UDP, cmd 0x05) instead of a separate UDP
-        // socket; the Go core answers DNS via DoH through the DNS
-        // tunnel and drops non-DNS UDP. QUIC (UDP/443) is the one
-        // exception: it is answered with ICMP Port Unreachable
-        // (1.0.13, nativeSetRejectQuic below) so apps fall back to
-        // TCP at once instead of waiting out a timeout.
-        sb.appendLine("  udp: 'tcp'")
+        // DNS backend (default): `udp: 'tcp'` (1.0.14) — the bridge
+        // forwards app UDP (DNS) to the Go core as length-prefixed
+        // datagrams over this same TCP connection (FWD_UDP, cmd
+        // 0x05); the Go core answers DNS via DoH through the DNS
+        // tunnel and drops non-DNS UDP. QUIC (UDP/443) is answered
+        // with ICMP Port Unreachable so apps fall back to TCP at
+        // once instead of waiting out a timeout.
+        //
+        // Aether backend: `udp: 'udp'` — standard SOCKS5 UDP
+        // ASSOCIATE. Aether carries arbitrary UDP through WARP, so
+        // DNS and QUIC work without the Go core's FWD_UDP extension.
+        sb.appendLine("  udp: '$udpMode'")
         // No fake-DNS block (1.0.10): fake DNS is OFF — the Go
         // core answers DNS, the bridge must not intercept it.
 

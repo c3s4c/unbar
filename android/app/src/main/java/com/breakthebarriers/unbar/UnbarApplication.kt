@@ -11,6 +11,7 @@ import com.breakthebarriers.unbar.data.security.SocksPasswordStore
 import com.breakthebarriers.unbar.data.tunnel.CoreTunnelBridge
 import com.breakthebarriers.unbar.data.tunnel.TunnelManager
 import com.breakthebarriers.unbar.model.LogLevel
+import com.breakthebarriers.unbar.tunnel.AetherBackend
 import com.breakthebarriers.unbar.tunnel.HevSocks5Tunnel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +51,16 @@ class UnbarApplication : MultiDexApplication() {
                 LogLevel.INFO -> container.logStore.info("HevSocks5Tunnel", message)
                 LogLevel.WARN -> container.logStore.warn("HevSocks5Tunnel", message)
                 LogLevel.ERROR -> container.logStore.error("HevSocks5Tunnel", message)
+            }
+        }
+        // Same for the optional Aether backend: its lifecycle messages
+        // (start, readiness, failure, stop) go into the in-app log so
+        // a failed Aether connect is visible on the Logs screen.
+        AetherBackend.logSink = { level, message ->
+            when (level) {
+                LogLevel.INFO -> container.logStore.info("AetherBackend", message)
+                LogLevel.WARN -> container.logStore.warn("AetherBackend", message)
+                LogLevel.ERROR -> container.logStore.error("AetherBackend", message)
             }
         }
         // Apply the saved diagnostic-logging switch before anything logs.

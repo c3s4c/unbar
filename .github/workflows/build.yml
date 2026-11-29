@@ -11,9 +11,41 @@ on:
 jobs:
   android:
     name: Android (debug APK)
-    # Tag pushes run only the release job below.
-    if: github.ref == 'refs/heads/main'
+    # The debug APK is built for:
+    #   - pushes to main,
+    #   - pull requests targeting main,
+    #   - manual runs (workflow_dispatch) from ANY branch or tag.
+    #
+    # A tag push does NOT run this job: version tags are handled by the
+    # signed release job below, and the debug job must never create a
+    # release.
+    #
+    # The pull-request case needs its own test: on a pull_request event
+    # github.ref is refs/pull/<n>/merge, never refs/heads/main, so the
+    # pull request's BASE branch is checked instead of the ref.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
+    # Least privilege: this job only reads the repository and writes
+    # workflow artifacts. It has no permission to create a release —
+    # that is the release job's job, and it is restricted to version
+    # tags. A pull request therefore cannot produce a GitHub Release.
+    permissions:
+      contents: read
+    env:
+      # The Aether revision and the API levels its library is built
+      # for. The preferred level is the app's own minSdk (21), so the
+      # library matches the APK exactly and the Aether backend works
+      # on every device Unbar supports; the fallback is the level
+      # upstream Aether itself uses (29), used only when the preferred
+      # level does not compile. Both are shared by every Aether step of
+      # this job (the cache keys include them). See
+      # AETHER_INTEGRATION.md, section 6.3.
+      AETHER_COMMIT: ef06971101ba3d4b30f0bb317a2bba81c9b55ca2
+      AETHER_API_LEVEL: "21"
+      AETHER_API_LEVEL_FALLBACK: "29"
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -53,12 +85,101 @@ jobs:
       # The fixed debug keystore lives in secrets, never in the repo —
       # restoring it keeps every CI debug APK on the same debug cert,
       # so it installs over the previous one (see build.gradle.kts).
+      #
+      # The secret is NOT available to a pull request from a fork, so a
+      # missing secret is a warning, not an error: the build continues
+      # with Gradle's auto-generated debug keystore (build.gradle.kts
+      # only uses the restored file when it exists). The cost is that
+      # such an APK has a different signature than the one installed
+      # from a main-branch build and cannot be installed over it
+      # without uninstalling first.
       - name: Restore debug keystore
         run: |
+          if [ -z "$UNBAR_DEBUG_KEYSTORE_BASE64" ]; then
+            echo "::warning::UNBAR_DEBUG_KEYSTORE_BASE64 is not available (pull request from a fork); Gradle will use its auto-generated debug keystore."
+            exit 0
+          fi
           echo "$UNBAR_DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
           test -s debug.keystore
         env:
           UNBAR_DEBUG_KEYSTORE_BASE64: ${{ secrets.UNBAR_DEBUG_KEYSTORE_BASE64 }}
+
+      # ------------------------------------------------------------------
+      # Optional Aether backend (Cloudflare WARP client, AGPL-3.0-only).
+      #
+      # Aether is built from its pinned upstream revision into
+      # libaether.so and dropped into android/app/src/main/jniLibs/<abi>/;
+      # the library is never committed. The step is allowed to fail: the
+      # Unbar DNS backend does not depend on it, and a build without the
+      # library reports the Aether backend as "not available on this
+      # device" (Settings > Connection). See AETHER_INTEGRATION.md.
+      # ------------------------------------------------------------------
+      - name: Install the Android NDK (Aether build)
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: 27.2.12479018
+
+      - name: Install Rust (Aether build)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install the native build tools (Aether build)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev cmake ninja-build
+          # The cache action validates every path it is given: the cargo
+          # git directory does not exist when Aether has no git
+          # dependency (quiche is vendored in-tree), so it is created
+          # here to keep the cache step from rejecting the whole path
+          # list.
+          mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git"
+
+      # The Rust build is expensive (BoringSSL and quiche are compiled
+      # from source, for three ABIs), so the cargo registry and the
+      # cargo target directories are cached.
+      #
+      # Restore and save are two separate actions on purpose: the
+      # standalone `save` action is an ordinary step with no post-step,
+      # so a cache problem can never fail the job that builds the DNS
+      # backend. Both steps are continue-on-error for the same reason.
+      # The target directory is per API level (target-api<level>), so
+      # the glob covers both the preferred and the fallback level.
+      - name: Restore the Rust build cache (Aether)
+        id: aether-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ github.workspace }}/.aether-build/aether/aether/target-api*
+          key: aether-rust-${{ env.AETHER_COMMIT }}-api${{ env.AETHER_API_LEVEL }}-${{ runner.os }}
+          restore-keys: |
+            aether-rust-${{ env.AETHER_COMMIT }}-api${{ env.AETHER_API_LEVEL }}-${{ runner.os }}-
+
+      - name: Build the Aether backend (optional)
+        id: aether-build
+        continue-on-error: true
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          AETHER_COMMIT: ${{ env.AETHER_COMMIT }}
+          AETHER_API_LEVEL: ${{ env.AETHER_API_LEVEL }}
+          AETHER_API_LEVEL_FALLBACK: ${{ env.AETHER_API_LEVEL_FALLBACK }}
+          AETHER_WORK_DIR: ${{ github.workspace }}/.aether-build
+        run: bash scripts/build-aether-android.sh
+
+      - name: Save the Rust build cache (Aether)
+        # Only a successful build is worth caching; a failed one would
+        # store half-written artifacts.
+        if: steps.aether-build.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ github.workspace }}/.aether-build/aether/aether/target-api*
+          key: aether-rust-${{ env.AETHER_COMMIT }}-api${{ env.AETHER_API_LEVEL }}-${{ runner.os }}-${{ hashFiles('scripts/build-aether-android.sh') }}
 
       - name: Build debug APK
         run: |
@@ -71,10 +192,40 @@ jobs:
           UNBAR_DEBUG_KEY_ALIAS: ${{ secrets.UNBAR_DEBUG_KEY_ALIAS }}
           UNBAR_DEBUG_KEY_PASSWORD: ${{ secrets.UNBAR_DEBUG_KEY_PASSWORD }}
 
+      # The APK is the artifact that matters: the library is only
+      # "shipped" when it is really inside it. The universal APK must
+      # carry libaether.so for ALL three ABIs, and each per-ABI APK
+      # must carry its own. A partial Aether build is a hard error —
+      # it must never be published as an Aether-enabled APK.
+      - name: Check the Aether backend in the APK
+        id: aether-check
+        run: |
+          set -u
+          DIR=android/app/build/outputs/apk/debug
+          UNIVERSAL="$DIR/app-universal-debug.apk"
+          test -f "$UNIVERSAL" || { echo "::error::$UNIVERSAL is missing"; exit 1; }
+          COUNT="$(unzip -l "$UNIVERSAL" | grep -c 'lib/[^/]*/libaether\.so' || true)"
+          echo "libaether.so entries in the universal APK: $COUNT"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "variant=dns-only" >> "$GITHUB_OUTPUT"
+            echo "::warning::The Aether backend is not in this APK; it ships the Unbar DNS backend only."
+          elif [ "$COUNT" -eq 3 ]; then
+            for abi in arm64-v8a armeabi-v7a x86_64; do
+              test -f "$DIR/app-$abi-debug.apk" || { echo "::error::the $abi APK is missing"; exit 1; }
+              unzip -l "$DIR/app-$abi-debug.apk" | grep -q "lib/$abi/libaether\.so" \
+                || { echo "::error::the $abi APK has no libaether.so"; exit 1; }
+            done
+            echo "variant=aether" >> "$GITHUB_OUTPUT"
+            echo "Aether backend: built and packaged into the APK"
+          else
+            echo "::error::the universal APK carries $COUNT libaether.so entries (expected 0 or 3)"
+            exit 1
+          fi
+
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: unbar-debug-apk
+          name: unbar-debug-apk-${{ steps.aether-check.outputs.variant }}
           path: android/app/build/outputs/apk/debug/app-universal-debug.apk
           if-no-files-found: error
 
@@ -127,10 +278,29 @@ jobs:
 
   release:
     name: Release (signed APK)
+    # Version tags only, and nothing else:
+    #   - a push of a v* tag            → github.ref is refs/tags/v...
+    #   - a pull request                → github.ref is refs/pull/<n>/merge
+    #   - a push to a branch            → github.ref is refs/heads/...
+    # so only the first case satisfies this test. The job therefore
+    # never runs for a pull request and never runs for a plain branch
+    # push, and a pull request can never create a GitHub Release.
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      # The Aether revision and the API levels its library is built
+      # for. The preferred level is the app's own minSdk (21), so the
+      # library matches the APK exactly and the Aether backend works
+      # on every device Unbar supports; the fallback is the level
+      # upstream Aether itself uses (29), used only when the preferred
+      # level does not compile. Both are shared by every Aether step of
+      # this job (the cache keys include them). See
+      # AETHER_INTEGRATION.md, section 6.3.
+      AETHER_COMMIT: ef06971101ba3d4b30f0bb317a2bba81c9b55ca2
+      AETHER_API_LEVEL: "21"
+      AETHER_API_LEVEL_FALLBACK: "29"
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -165,6 +335,80 @@ jobs:
         env:
           UNBAR_RELEASE_KEYSTORE_BASE64: ${{ secrets.UNBAR_RELEASE_KEYSTORE_BASE64 }}
 
+      # ------------------------------------------------------------------
+      # Optional Aether backend (Cloudflare WARP client, AGPL-3.0-only).
+      # Same recipe as the debug job; see AETHER_INTEGRATION.md. The step
+      # may fail without blocking the release: the DNS backend does not
+      # depend on it.
+      # ------------------------------------------------------------------
+      - name: Install the Android NDK (Aether build)
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: 27.2.12479018
+
+      - name: Install Rust (Aether build)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install the native build tools (Aether build)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev cmake ninja-build
+          # The cache action validates every path it is given: the cargo
+          # git directory does not exist when Aether has no git
+          # dependency (quiche is vendored in-tree), so it is created
+          # here to keep the cache step from rejecting the whole path
+          # list.
+          mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git"
+
+      # The Rust build is expensive (BoringSSL and quiche are compiled
+      # from source, for three ABIs), so the cargo registry and the
+      # cargo target directories are cached.
+      #
+      # Restore and save are two separate actions on purpose: the
+      # standalone `save` action is an ordinary step with no post-step,
+      # so a cache problem can never fail the release job that builds
+      # the DNS backend. Both steps are continue-on-error for the same
+      # reason. The target directory is per API level
+      # (target-api<level>), so the glob covers both the preferred and
+      # the fallback level.
+      - name: Restore the Rust build cache (Aether)
+        id: aether-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ github.workspace }}/.aether-build/aether/aether/target-api*
+          key: aether-rust-${{ env.AETHER_COMMIT }}-api${{ env.AETHER_API_LEVEL }}-${{ runner.os }}
+          restore-keys: |
+            aether-rust-${{ env.AETHER_COMMIT }}-api${{ env.AETHER_API_LEVEL }}-${{ runner.os }}-
+
+      - name: Build the Aether backend (optional)
+        id: aether-build
+        continue-on-error: true
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          AETHER_COMMIT: ${{ env.AETHER_COMMIT }}
+          AETHER_API_LEVEL: ${{ env.AETHER_API_LEVEL }}
+          AETHER_API_LEVEL_FALLBACK: ${{ env.AETHER_API_LEVEL_FALLBACK }}
+          AETHER_WORK_DIR: ${{ github.workspace }}/.aether-build
+        run: bash scripts/build-aether-android.sh
+
+      - name: Save the Rust build cache (Aether)
+        # Only a successful build is worth caching; a failed one would
+        # store half-written artifacts.
+        if: steps.aether-build.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ github.workspace }}/.aether-build/aether/aether/target-api*
+          key: aether-rust-${{ env.AETHER_COMMIT }}-api${{ env.AETHER_API_LEVEL }}-${{ runner.os }}-${{ hashFiles('scripts/build-aether-android.sh') }}
+
       - name: Build signed release APK
         run: |
           cd android
@@ -176,21 +420,74 @@ jobs:
           UNBAR_KEY_ALIAS: ${{ secrets.UNBAR_KEY_ALIAS }}
           UNBAR_KEY_PASSWORD: ${{ secrets.UNBAR_KEY_PASSWORD }}
 
+      # The APK is the artifact that matters: the library is only
+      # "shipped" when it is really inside it. The universal APK must
+      # carry libaether.so for ALL three ABIs, and each per-ABI APK
+      # must carry its own. A partial Aether build is a hard error —
+      # it must never be published as an Aether-enabled APK.
+      - name: Check the Aether backend in the APK
+        id: aether-check
+        run: |
+          set -u
+          DIR=android/app/build/outputs/apk/release
+          UNIVERSAL="$DIR/app-universal-release.apk"
+          test -f "$UNIVERSAL" || { echo "::error::$UNIVERSAL is missing"; exit 1; }
+          COUNT="$(unzip -l "$UNIVERSAL" | grep -c 'lib/[^/]*/libaether\.so' || true)"
+          echo "libaether.so entries in the universal APK: $COUNT"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "variant=dns-only" >> "$GITHUB_OUTPUT"
+            echo "::warning::The Aether backend is not in this APK; it ships the Unbar DNS backend only."
+          elif [ "$COUNT" -eq 3 ]; then
+            for abi in arm64-v8a armeabi-v7a x86_64; do
+              test -f "$DIR/app-$abi-release.apk" || { echo "::error::the $abi APK is missing"; exit 1; }
+              unzip -l "$DIR/app-$abi-release.apk" | grep -q "lib/$abi/libaether\.so" \
+                || { echo "::error::the $abi APK has no libaether.so"; exit 1; }
+            done
+            echo "variant=aether" >> "$GITHUB_OUTPUT"
+            echo "Aether backend: built and packaged into the APK"
+          else
+            echo "::error::the universal APK carries $COUNT libaether.so entries (expected 0 or 3)"
+            exit 1
+          fi
+
       - name: Create GitHub Release
         run: |
           VERSION="${{ github.ref_name }}"   # v1.0.0
           VERSION="${VERSION#v}"             # 1.0.0
+          VARIANT="${{ steps.aether-check.outputs.variant }}"
           cd android/app/build/outputs/apk/release
-          cp app-universal-release.apk "Unbar-${VERSION}-universal.apk"
-          cp app-arm64-v8a-release.apk "Unbar-${VERSION}-arm64-v8a.apk"
-          cp app-armeabi-v7a-release.apk "Unbar-${VERSION}-armeabi-v7a.apk"
-          cp app-x86_64-release.apk "Unbar-${VERSION}-x86_64.apk"
+          # The asset names carry the variant: an APK that contains
+          # Aether is a combined work under AGPL-3.0, a DNS-only APK
+          # is under GPL-3.0. They must never be confused.
+          cp app-universal-release.apk "Unbar-${VERSION}-universal-${VARIANT}.apk"
+          cp app-arm64-v8a-release.apk "Unbar-${VERSION}-arm64-v8a-${VARIANT}.apk"
+          cp app-armeabi-v7a-release.apk "Unbar-${VERSION}-armeabi-v7a-${VARIANT}.apk"
+          cp app-x86_64-release.apk "Unbar-${VERSION}-x86_64-${VARIANT}.apk"
+          if [ "$VARIANT" = "aether" ]; then
+            NOTES=$(printf '%s\n' \
+              "Unbar, with the optional Aether (Cloudflare WARP) backend." \
+              "" \
+              "These APKs contain Aether (https://github.com/CluvexStudio/Aether)," \
+              "which is licensed AGPL-3.0-only. The APK is therefore a combined" \
+              "work and is distributed under the AGPL-3.0: the complete" \
+              "corresponding source (Unbar + Aether at the pinned revision + the" \
+              "build scripts) must be offered with it, and the copyright and" \
+              "license notices must be kept. See AETHER_INTEGRATION.md and" \
+              "THIRD_PARTY.md in the source repository.")
+          else
+            NOTES=$(printf '%s\n' \
+              "Unbar, DNS-tunnel backend only." \
+              "" \
+              "These APKs do NOT contain Aether, so they are distributed under" \
+              "the GPL-3.0 (the license of Unbar). The optional Aether backend" \
+              "was not built for this release.")
+          fi
           gh release create "${{ github.ref_name }}" \
             --title "${{ github.ref_name }}" \
-            --notes "Unbar ${{ github.ref_name }}." \
-            "Unbar-${VERSION}-universal.apk" \
-            "Unbar-${VERSION}-arm64-v8a.apk" \
-            "Unbar-${VERSION}-armeabi-v7a.apk" \
-            "Unbar-${VERSION}-x86_64.apk"
+            --notes "$NOTES" \
+            "Unbar-${VERSION}-universal-${VARIANT}.apk" \
+            "Unbar-${VERSION}-arm64-v8a-${VARIANT}.apk" \
+            "Unbar-${VERSION}-armeabi-v7a-${VARIANT}.apk" \
+            "Unbar-${VERSION}-x86_64-${VARIANT}.apk"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

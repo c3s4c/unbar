@@ -22,7 +22,10 @@ import com.breakthebarriers.unbar.model.userResolvers
 import com.breakthebarriers.unbar.model.TunnelStats
 import com.breakthebarriers.unbar.model.TunnelStatus
 import com.breakthebarriers.unbar.model.TunnelUiSnapshot
+import com.breakthebarriers.unbar.model.VpnBackend
 import com.breakthebarriers.unbar.service.UnbarTileService
+import com.breakthebarriers.unbar.tunnel.AetherBackend
+import com.breakthebarriers.unbar.tunnel.HevSocks5Tunnel
 import com.breakthebarriers.unbar.service.UnbarVpnService
 import com.breakthebarriers.unbar.widget.UnbarWidgetUpdater
 import kotlinx.coroutines.CoroutineScope
@@ -78,6 +81,12 @@ private val _snapshot = MutableStateFlow(TunnelUiSnapshot())
 val snapshot: StateFlow<TunnelUiSnapshot> = _snapshot.asStateFlow()
 
 private var statsJob: Job? = null
+// Which backend the live snapshot belongs to. Set when a connect
+// starts and read by the stats loop and applyLiveSettings, so a
+// settings change mid-session never redirects a running tunnel's
+// telemetry or live updates to the other backend.
+@Volatile
+private var activeBackend: VpnBackend = VpnBackend.UNBAR_DNS
 private var lastRecordedUp = 0L
 private var lastRecordedDown = 0L
 // (1.0.38, e-i): usage deltas accumulate in memory and flush to
@@ -217,27 +226,41 @@ fun requestDisconnect() {
     context.startService(intent)
 }
 
-fun markConnecting(mode: ConnectionMode, server: ServerEntity) {
+// Aether is not tied to a Unbar server row; the status card and the
+// history row still need a readable label when none is selected.
+private fun defaultBackendName(backend: VpnBackend): String =
+    if (backend == VpnBackend.AETHER) "Aether (WARP)" else "Unbar DNS"
+
+fun markConnecting(mode: ConnectionMode, server: ServerEntity?, backend: VpnBackend) {
+    activeBackend = backend
     lastRecordedUp = 0L
     lastRecordedDown = 0L
     _snapshot.value = TunnelUiSnapshot(
         status = TunnelStatus.CONNECTING,
         mode = mode,
-        connectedServerName = server.name,
-        connectedServerZone = server.zone,
-        connectedServerIp = server.lastServerIp.orEmpty()
+        backend = backend,
+        connectedServerName = server?.name ?: defaultBackendName(backend),
+        connectedServerZone = server?.zone.orEmpty(),
+        connectedServerIp = server?.lastServerIp.orEmpty()
     )
     UnbarWidgetUpdater.update(context)
 }
 
-fun markConnected(mode: ConnectionMode, server: ServerEntity, resolvedIp: String) {
+fun markConnected(
+    mode: ConnectionMode,
+    server: ServerEntity?,
+    resolvedIp: String,
+    backend: VpnBackend
+) {
+    activeBackend = backend
     val nowMs = System.currentTimeMillis()
     _snapshot.update {
         it.copy(
             status = TunnelStatus.CONNECTED,
             mode = mode,
-            connectedServerName = server.name,
-            connectedServerZone = server.zone,
+            backend = backend,
+            connectedServerName = server?.name ?: defaultBackendName(backend),
+            connectedServerZone = server?.zone.orEmpty(),
             connectedServerIp = resolvedIp,
             errorMessage = null,
             // A watchdog reconnect re-enters markConnected for
@@ -247,7 +270,7 @@ fun markConnected(mode: ConnectionMode, server: ServerEntity, resolvedIp: String
             connectedSinceMs = it.connectedSinceMs ?: nowMs
         )
     }
-    startStatsLoop(server.id, resolvedIp, server.zone)
+    startStatsLoop(server?.id ?: 0L, resolvedIp, server?.zone.orEmpty(), backend)
     // (1.0.15, C8): open a history session only if none is open
     // (a reconnect reuses the existing row); reset the byte
     // accumulators for a genuinely new session.
@@ -258,8 +281,8 @@ fun markConnected(mode: ConnectionMode, server: ServerEntity, resolvedIp: String
             runCatching {
                 currentSessionId = dao.insertSession(
                     SessionEntity(
-                        serverName = server.name,
-                        serverZone = server.zone,
+                        serverName = server?.name ?: defaultBackendName(backend),
+                        serverZone = server?.zone.orEmpty(),
                         startedAtMs = nowMs
                     )
                 )
@@ -356,6 +379,13 @@ fun applyLiveSettings(settings: AppSettings) {
     // are all sized at connect time), and the Settings screen
     // says so. No auto-reconnect is triggered.
     if (_snapshot.value.status != TunnelStatus.CONNECTED) return
+    // Aether owns its own routing/transport; the Go-only live
+    // setters below have no meaning for it. Reconnect to apply a
+    // changed setting (the Settings UI says so for MTU already).
+    if (activeBackend == VpnBackend.AETHER) {
+        logStore.info("TunnelManager", "Aether backend: live routing/bandwidth settings do not apply; reconnect to change them")
+        return
+    }
     scope.launch {
         runCatching {
             bridge.setBandwidthLimit(settings.uploadLimitBps, settings.downloadLimitBps)
@@ -816,7 +846,15 @@ private fun syncVerifiedResolvers(stats: TunnelStats) {
 // blank until it does, and the status card shows just the name
 // meanwhile.
 
-private fun startStatsLoop(serverId: Long, initialIp: String, zone: String) {
+private fun startStatsLoop(serverId: Long, initialIp: String, zone: String, backend: VpnBackend) {
+    // Aether has no Go core to poll: its counters come from the same
+    // hev bridge, and its health/latency from a real SOCKS5 CONNECT.
+    // Keeping this in a separate loop leaves the DNS path below
+    // byte-for-byte unchanged.
+    if (backend == VpnBackend.AETHER) {
+        startAetherStatsLoop(initialIp)
+        return
+    }
     statsJob?.cancel()
     statsJob = scope.launch {
         // The Go core resolves the server IP asynchronously (NS
@@ -1041,6 +1079,96 @@ private fun startStatsLoop(serverId: Long, initialIp: String, zone: String) {
                     )
                 }
             }
+            delay(1500L)
+        }
+    }
+}
+
+// Aether statistics: the same 1.5s cadence and snapshot fields as
+// the DNS loop, but sourced from the hev bridge (VPN mode) and a
+// real SOCKS5 CONNECT (latency/health) instead of the Go core.
+// Resolver-path, stream and dial-error diagnostics are Go-only and
+// are intentionally absent. qualityScore stays -1 (no path data).
+private fun startAetherStatsLoop(initialIp: String) {
+    statsJob?.cancel()
+    statsJob = scope.launch {
+        var effectiveIp = initialIp
+        var tick = 0
+        var lastUp = 0L
+        var lastDown = 0L
+        var lastStatsLogMs = 0L
+        val liveLatencyMs = java.util.concurrent.atomic.AtomicLong(0L)
+        val loopScope = this
+        var latencyPingJob: Job? = null
+
+        fun launchLatencyPing() {
+            if (latencyPingJob?.isActive == true) return
+            latencyPingJob = loopScope.launch {
+                val pingMs = withTimeoutOrNull(30_000L) {
+                    runCatching { AetherBackend.testLatency() }.getOrNull()
+                }
+                if (pingMs != null && pingMs > 0L) liveLatencyMs.set(pingMs)
+            }
+        }
+
+        launchLatencyPing()
+        while (isActive) {
+            val stats = AetherBackend.statsSnapshot().stats
+            val resolvedIp = stats.serverIp.ifBlank { effectiveIp }
+            if (resolvedIp.isNotBlank()) effectiveIp = resolvedIp
+
+            tick++
+            if (tick % 20 == 0) launchLatencyPing()
+            val latencyMs = liveLatencyMs.get().let { if (it > 0L) it else stats.latencyMs }
+
+            val deltaUp = (stats.wireUpSession - lastUp).coerceAtLeast(0L)
+            val deltaDown = (stats.wireDownSession - lastDown).coerceAtLeast(0L)
+            lastUp = stats.wireUpSession
+            lastDown = stats.wireDownSession
+            sessionBytesUp += deltaUp
+            sessionBytesDown += deltaDown
+
+            val newStats = stats.copy(
+                serverIp = resolvedIp,
+                latencyMs = latencyMs,
+                speedUpBps = deltaUp * 1000L / 1500L,
+                speedDownBps = deltaDown * 1000L / 1500L,
+                bytesUpSession = sessionBytesUp,
+                bytesDownSession = sessionBytesDown,
+                qualityScore = -1
+            )
+            _snapshot.update { current ->
+                val newIp = resolvedIp.ifBlank { current.connectedServerIp }
+                if (newIp == current.connectedServerIp &&
+                    !statsChangedMaterially(current.stats, newStats)
+                ) {
+                    current
+                } else {
+                    current.copy(connectedServerIp = newIp, stats = newStats)
+                }
+            }
+
+            if (deltaUp > 0L || deltaDown > 0L) {
+                pendingUsageUp += deltaUp
+                pendingUsageDown += deltaDown
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastUsageFlushMs >= 30_000L) {
+                    lastUsageFlushMs = nowMs
+                    flushPendingUsageNow()
+                }
+            }
+
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastStatsLogMs >= 20_000L) {
+                lastStatsLogMs = nowMs
+                HevSocks5Tunnel.getStats()?.let { hs ->
+                    logStore.info(
+                        "AetherStats",
+                        "bridge tx=${hs.txBytes}B (${hs.txPackets}pkts) rx=${hs.rxBytes}B (${hs.rxPackets}pkts)"
+                    )
+                }
+            }
+
             delay(1500L)
         }
     }

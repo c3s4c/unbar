@@ -23,6 +23,8 @@ import com.breakthebarriers.unbar.data.db.ServerEntity
 import com.breakthebarriers.unbar.model.AppSettings
 import com.breakthebarriers.unbar.model.ConnectionMode
 import com.breakthebarriers.unbar.model.PerAppRoutingMode
+import com.breakthebarriers.unbar.model.VpnBackend
+import com.breakthebarriers.unbar.tunnel.AetherBackend
 import com.breakthebarriers.unbar.tunnel.HevSocks5Tunnel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +54,17 @@ class UnbarVpnService : VpnService() {
         // port (settings.socksPort, default 1080): the VPN backend must
         // never clash with the port the user exposes to other apps.
         private const val HEV_INTERNAL_SOCKS_PORT = 18080
+        // Aether's own loopback SOCKS5 port in VPN mode. Separate from
+        // both the Go bridge port (18080) and Aether's upstream default
+        // (1819), and from the user's SOCKS-mode port.
+        private const val AETHER_INTERNAL_SOCKS_PORT = 18190
+
+        // Aether's inner stack carries the tunnel at an MTU of 1280 on
+        // its default transport (HTTP/3) — aether/src/modes/mod.rs,
+        // `TUNNEL_MTU`. A TUN MTU above that would hand Aether
+        // segments its netstack cannot carry, so the Aether backend
+        // caps the TUN at this value. The DNS backend is unaffected.
+        private const val AETHER_MAX_TUNNEL_MTU = 1280
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -85,8 +98,21 @@ class UnbarVpnService : VpnService() {
     private val goStopExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "go-stop").apply { isDaemon = true }
     }
+
+    // Same pattern for the optional Aether backend: aether_job_cancel
+    // and the job's wind-down are blocking native calls, so they run
+    // on their own daemon thread and are waited on with a hard
+    // deadline only.
+    private val aetherStopExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "aether-stop").apply { isDaemon = true }
+    }
     @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
+    // Which backend the currently-running (or last-started) tunnel
+    // uses. Teardown dispatches on this, not on the current setting,
+    // so a backend change in Settings never misroutes a stop.
+    @Volatile
+    private var runningBackend: VpnBackend = VpnBackend.UNBAR_DNS
     // Guards the tunInterface swap (connect assigns, teardown
     // closes, and the onDestroy waiter closes from its own
     // thread) so a close can never race an assign.
@@ -185,7 +211,11 @@ class UnbarVpnService : VpnService() {
         // unblocks a stuck bridge — a stuck bridge holding a
         // closed, reused fd number is worse than a stuck bridge.
         stopHevTunnelAsync()
-        stopGoBridgeAsync()
+        // The running backend's stop (the Go core for UNBAR_DNS,
+        // the Aether job for AETHER) is fire-and-forget too — same
+        // reason as the bridge stop above: onDestroy runs on the
+        // main thread and must never wait on a blocking native call.
+        stopBackendAsync()
         Thread({
             closeTunInterfaceWhenStopped(5_000L)
         }, "tun-close-wait").apply { isDaemon = true }.start()
@@ -193,6 +223,7 @@ class UnbarVpnService : VpnService() {
         serviceScope.cancel()
         hevStopExecutor.shutdown()
         goStopExecutor.shutdown()
+        aetherStopExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -247,11 +278,48 @@ class UnbarVpnService : VpnService() {
             if (loadedSettings.mtu == 0) {
                 container.logStore.info(TAG, "MTU Auto resolved to $effectiveMtu")
             }
-            val settings = loadedSettings.copy(mtu = effectiveMtu)
-            val servers = container.dao.getAllServers()
-            val server = selectServer(settings.activeServerId, servers)
+            var settings = loadedSettings.copy(mtu = effectiveMtu)
+            val backend = settings.vpnBackend
+            // Aether's own stack carries the tunnel at an MTU of 1280
+            // (its default HTTP/3 transport). A larger TUN MTU would
+            // hand it segments it cannot carry, so the TUN and the
+            // bridge are capped to Aether's limit. The DNS backend
+            // keeps the user's MTU exactly as before.
+            if (backend == VpnBackend.AETHER && settings.mtu > AETHER_MAX_TUNNEL_MTU) {
+                container.logStore.warn(
+                    TAG,
+                    "MTU ${settings.mtu} is above Aether's inner limit ($AETHER_MAX_TUNNEL_MTU); the tunnel uses $AETHER_MAX_TUNNEL_MTU"
+                )
+                settings = settings.copy(mtu = AETHER_MAX_TUNNEL_MTU)
+            }
+            // A backend switch while the service is live is a full
+            // teardown first: the old data plane must not keep running
+            // under the new backend. Normal reconnects keep the same
+            // backend and skip this (their teardown already ran).
+            if (runningBackend != backend) {
+                if (isTunnelUp || tunInterface != null) {
+                    container.logStore.info(
+                        TAG,
+                        "Backend changed from ${runningBackend.name} to ${backend.name}; tearing down the previous backend"
+                    )
+                }
+                stopHevTunnel()
+                stopBackend()
+                closeTunInterfaceWhenStopped()
+            }
+            runningBackend = backend
 
-            if (server == null) {
+            val servers = container.dao.getAllServers()
+            // Aether is a WARP client, not a Unbar DNS server: it does
+            // not need a server row. The DNS backend keeps the original
+            // requirement and error.
+            val server = if (backend == VpnBackend.UNBAR_DNS) {
+                selectServer(settings.activeServerId, servers)
+            } else {
+                null
+            }
+
+            if (backend == VpnBackend.UNBAR_DNS && server == null) {
                 val msg = getString(R.string.no_server_configured)
                 container.logStore.error(TAG, msg)
                 container.tunnelManager.markError(msg)
@@ -259,56 +327,66 @@ class UnbarVpnService : VpnService() {
                 return@launch
             }
 
-            container.settingsRepository.setActiveServerId(server.id)
-            container.tunnelManager.markConnecting(settings.connectionMode, server)
+            if (server != null) {
+                container.settingsRepository.setActiveServerId(server.id)
+            }
+            container.tunnelManager.markConnecting(settings.connectionMode, server, backend)
             container.logStore.info(
                 TAG,
-                "Connecting in ${settings.connectionMode.name} mode to ${server.name} (${server.zone})"
+                "Connecting in ${settings.connectionMode.name} mode via ${backend.name}" +
+                    (server?.let { " to ${it.name} (${it.zone})" } ?: "")
             )
 
             try {
                 val bridge = container.tunnelManager.bridge
-                // (1.0.3): per-network resolver memory — load this
-                // network's own pool (else the global pool) before
-                // the lists below are built from it.
-                refreshNetworkResolverPool(currentNetwork)
-                val resolvers = container.tunnelManager.resolveListForSettings(settings)
-                val discoveryEnabled = container.tunnelManager.isDiscoveryEnabled(settings)
+                if (backend == VpnBackend.UNBAR_DNS) {
+                    // (1.0.3): per-network resolver memory — load this
+                    // network's own pool (else the global pool) before
+                    // the lists below are built from it.
+                    refreshNetworkResolverPool(currentNetwork)
+                    val resolvers = container.tunnelManager.resolveListForSettings(settings)
+                    val discoveryEnabled = container.tunnelManager.isDiscoveryEnabled(settings)
 
-                // DNS answer-size cap (1.0.28): must be stored on the
-                // Go tunnel BEFORE start() — Start() reads it when
-                // building the client config. Applies on next connect.
-                bridge.setMaxAnswer(settings.maxAnswer)
-                // (1.0.3): the background pool probe uses the scan
-                // transport too (a TCP-only resolver kept by a
-                // UDP + TCP scan must not be evicted by UDP probes).
-                bridge.setScanTransport(settings.scanUdpTcp)
+                    // DNS answer-size cap (1.0.28): must be stored on the
+                    // Go tunnel BEFORE start() — Start() reads it when
+                    // building the client config. Applies on next connect.
+                    bridge.setMaxAnswer(settings.maxAnswer)
+                    // (1.0.3): the background pool probe uses the scan
+                    // transport too (a TCP-only resolver kept by a
+                    // UDP + TCP scan must not be evicted by UDP probes).
+                    bridge.setScanTransport(settings.scanUdpTcp)
 
-                // (1.0.53): the rest of the pool goes as Discovery
-                // candidates — also before start(), for the same
-                // reason. Custom mode has no pool: empty.
-                bridge.setDiscoveryCandidates(container.tunnelManager.candidateListForSettings(settings))
+                    // (1.0.53): the rest of the pool goes as Discovery
+                    // candidates — also before start(), for the same
+                    // reason. Custom mode has no pool: empty.
+                    bridge.setDiscoveryCandidates(container.tunnelManager.candidateListForSettings(settings))
 
-                // 1. Start the tunnel core
-                bridge.start(
-                    zone = server.zone,
-                    serverKeyB64 = server.publicKeyB64,
-                    resolvers = resolvers,
-                    discoveryEnabled = discoveryEnabled,
-                    country = settings.discoveryCountry,
-                    tcpMode = settings.tcpMode
-                )
-                // Hand the whole pool to the Go core so its
-                // background 30s loop rotates over it from the first
-                // tick (never the full 2,307). In Custom mode the
-                // list is the user's own resolvers; in Built-in mode
-                // with no memory the list is empty and the loop has
-                // nothing to probe until a Test scan supplies one.
-                container.tunnelManager.handProbeList(container.tunnelManager.probeListForSettings(settings))
-                // 2. Apply geo bypass & custom bypass domains before attaching TUN (Routing step 2)
-                bridge.setGeoBypass(settings.iranGeoBypass)
-                bridge.setBypassDomains(settings.customBypassList)
-                bridge.setBandwidthLimit(settings.uploadLimitBps, settings.downloadLimitBps)
+                    // 1. Start the tunnel core
+                    bridge.start(
+                        zone = server!!.zone,
+                        serverKeyB64 = server.publicKeyB64,
+                        resolvers = resolvers,
+                        discoveryEnabled = discoveryEnabled,
+                        country = settings.discoveryCountry,
+                        tcpMode = settings.tcpMode
+                    )
+                    // Hand the whole pool to the Go core so its
+                    // background 30s loop rotates over it from the first
+                    // tick (never the full 2,307). In Custom mode the
+                    // list is the user's own resolvers; in Built-in mode
+                    // with no memory the list is empty and the loop has
+                    // nothing to probe until a Test scan supplies one.
+                    container.tunnelManager.handProbeList(container.tunnelManager.probeListForSettings(settings))
+                    // 2. Apply geo bypass & custom bypass domains before attaching TUN (Routing step 2)
+                    bridge.setGeoBypass(settings.iranGeoBypass)
+                    bridge.setBypassDomains(settings.customBypassList)
+                    bridge.setBandwidthLimit(settings.uploadLimitBps, settings.downloadLimitBps)
+                } else {
+                    // Aether owns provisioning, scanning, routing and
+                    // transport. The Go core is deliberately NOT
+                    // started: the two data planes never run together.
+                    container.logStore.info(TAG, "Aether backend selected; the Go DNS core is not started")
+                }
 
                 // 3. Configure mode-specific transport (Routing step 1 & 3)
                 if (settings.connectionMode == ConnectionMode.VPN) {
@@ -316,25 +394,44 @@ class UnbarVpnService : VpnService() {
                         ?: throw IllegalStateException("VpnService.Builder.establish() returned null — check VPN permission")
                     synchronized(tunLock) { tunInterface = pfd }
                     // VPN mode: the tunnel bridge (lwIP) owns the TUN fd
-                    // and forwards traffic to the Go SOCKS5 proxy on
-                    // loopback. The Go tunstack is NOT used here — it
-                    // is the iOS data plane (see core/tunstack.go).
-                    // MTU: the TUN interface (Builder.setMtu below)
-                    // and the bridge (mtu below) both use settings.mtu.
-                    val hevPort = findFreePort(HEV_INTERNAL_SOCKS_PORT)
-                    bridge.startSocks(hevPort, "", "")
-                    // (1.0.38, g): fail fast — verify the loopback
-                    // SOCKS listener is actually accepting before
-                    // the bridge is started on top of it.
-                    // findFreePort only proves the port was free a
-                    // moment ago (TOCTOU), and startSocks() throws
-                    // on a Go listen error but cannot prove the
-                    // listener accepts. Without this probe a dead
-                    // SOCKS backend only surfaces in the watchdog
-                    // 20s later.
-                    if (!bridge.verifySocksListening(hevPort)) {
-                        runCatching { bridge.stopSocks() }
-                        throw IllegalStateException("Internal SOCKS5 proxy is not accepting on 127.0.0.1:$hevPort")
+                    // and forwards traffic to a loopback SOCKS5 proxy.
+                    // The proxy is the Go DNS core for UNBAR_DNS, or
+                    // Aether's own listener for AETHER. MTU: the TUN
+                    // interface (Builder.setMtu below) and the bridge
+                    // (mtu below) both use settings.mtu.
+                    val hevPort = findFreePort(
+                        if (backend == VpnBackend.UNBAR_DNS) HEV_INTERNAL_SOCKS_PORT
+                        else AETHER_INTERNAL_SOCKS_PORT
+                    )
+                    if (backend == VpnBackend.UNBAR_DNS) {
+                        bridge.startSocks(hevPort, "", "")
+                        // (1.0.38, g): fail fast — verify the loopback
+                        // SOCKS listener is actually accepting before
+                        // the bridge is started on top of it.
+                        // findFreePort only proves the port was free a
+                        // moment ago (TOCTOU), and startSocks() throws
+                        // on a Go listen error but cannot prove the
+                        // listener accepts. Without this probe a dead
+                        // SOCKS backend only surfaces in the watchdog
+                        // 20s later.
+                        if (!bridge.verifySocksListening(hevPort)) {
+                            runCatching { bridge.stopSocks() }
+                            throw IllegalStateException("Internal SOCKS5 proxy is not accepting on 127.0.0.1:$hevPort")
+                        }
+                    } else {
+                        // Aether.start() waits for a real SOCKS5
+                        // greeting, so a returned success means the
+                        // WARP tunnel is ready for hev, not merely that
+                        // the port was bound.
+                        val aether = AetherBackend.start(
+                            applicationContext,
+                            hevPort,
+                            if (settings.diagnosticLogsEnabled) "debug" else "info"
+                        )
+                        if (aether.isFailure) {
+                            throw aether.exceptionOrNull()
+                                ?: RuntimeException("Aether backend failed to start")
+                        }
                     }
                     val hevResult = HevSocks5Tunnel.start(
                         tunFd = pfd,
@@ -345,46 +442,92 @@ class UnbarVpnService : VpnService() {
                         // Bridge C-log file (1.0.14): the bridge writes its own
                         // diagnostic logs here; the tailer feeds them
                         // into LogStore. Fresh file per session.
-                        logFilePath = java.io.File(filesDir, "hev.log").absolutePath
+                        logFilePath = java.io.File(filesDir, "hev.log").absolutePath,
+                        // Aether carries real UDP (standard SOCKS5 UDP
+                        // ASSOCIATE), so DNS and QUIC are not rejected.
+                        udpMode = if (backend == VpnBackend.AETHER) "udp" else "tcp",
+                        rejectQuic = backend == VpnBackend.UNBAR_DNS,
+                        rejectNonDnsUdp = backend == VpnBackend.UNBAR_DNS
                     )
                     if (hevResult.isFailure) {
-                        runCatching { bridge.stopSocks() }
+                        if (backend == VpnBackend.UNBAR_DNS) {
+                            runCatching { bridge.stopSocks() }
+                        } else {
+                            AetherBackend.stop()
+                        }
                         throw hevResult.exceptionOrNull()
                             ?: RuntimeException("Tunnel bridge failed to start")
                     }
-                    container.logStore.info(TAG, "Tunnel bridge started (SOCKS5 127.0.0.1:$hevPort, TUN fd=${pfd.fd})")
+                    container.logStore.info(
+                        TAG,
+                        "Tunnel bridge started (SOCKS5 127.0.0.1:$hevPort, TUN fd=${pfd.fd}, backend=${backend.name})"
+                    )
                 } else {
-                    val socksPass = container.settingsRepository.getSocksPassword()
-                    bridge.startSocks(settings.socksPort, settings.socksUsername, socksPass)
-                    // (1.0.38, g): same fail-fast probe as VPN
-                    // mode — a listener that never accepts must
-                    // fail the connect now, not 20s later.
-                    if (!bridge.verifySocksListening(settings.socksPort)) {
-                        runCatching { bridge.stopSocks() }
-                        throw IllegalStateException("Local SOCKS5 proxy is not accepting on 127.0.0.1:${settings.socksPort}")
+                    if (backend == VpnBackend.UNBAR_DNS) {
+                        val socksPass = container.settingsRepository.getSocksPassword()
+                        bridge.startSocks(settings.socksPort, settings.socksUsername, socksPass)
+                        // (1.0.38, g): same fail-fast probe as VPN
+                        // mode — a listener that never accepts must
+                        // fail the connect now, not 20s later.
+                        if (!bridge.verifySocksListening(settings.socksPort)) {
+                            runCatching { bridge.stopSocks() }
+                            throw IllegalStateException("Local SOCKS5 proxy is not accepting on 127.0.0.1:${settings.socksPort}")
+                        }
+                        container.logStore.info(TAG, "Local SOCKS5 proxy listening on 127.0.0.1:${settings.socksPort}")
+                    } else {
+                        // Aether's SOCKS5 has no authentication. It is
+                        // bound to loopback only, so the unauthenticated
+                        // listener is never exposed to the LAN; the
+                        // Unbar SOCKS username/password settings cannot
+                        // be applied to it.
+                        if (settings.socksUsername.isNotBlank() || settings.hasSocksPassword) {
+                            container.logStore.warn(
+                                TAG,
+                                "Aether SOCKS5 does not support authentication; its listener is loopback-only and the configured SOCKS credentials are ignored"
+                            )
+                        }
+                        val aether = AetherBackend.start(
+                            applicationContext,
+                            settings.socksPort,
+                            if (settings.diagnosticLogsEnabled) "debug" else "info"
+                        )
+                        if (aether.isFailure) {
+                            throw aether.exceptionOrNull()
+                                ?: RuntimeException("Aether backend failed to start")
+                        }
+                        container.logStore.info(
+                            TAG,
+                            "Aether SOCKS5 listening on 127.0.0.1:${settings.socksPort} (loopback only, no authentication)"
+                        )
                     }
-                    container.logStore.info(TAG, "Local SOCKS5 proxy listening on 127.0.0.1:${settings.socksPort}")
                 }
 
                 // Resolve server IP for Model B status card — from
                 // the Go core only (it resolves the zone through the
                 // tunnel). No system-DNS fallback: a direct lookup
                 // would leave the tunnel and leak the server zone.
-                // Blank until Go resolves it; the stats loop fills
-                // it in and the card shows just the name meanwhile.
-                val stats = bridge.stats()
-                val serverIp = stats.serverIp
+                // Aether's FFI exposes no exit IP, so the field stays
+                // blank there. The stats loop fills the DNS case in.
+                val serverIp = if (backend == VpnBackend.UNBAR_DNS) {
+                    bridge.stats().serverIp
+                } else {
+                    ""
+                }
 
-                container.tunnelManager.markConnected(settings.connectionMode, server, serverIp)
+                container.tunnelManager.markConnected(settings.connectionMode, server, serverIp, backend)
                 isTunnelUp = true
                 // Notification shows only the protected status, never
                 // the server IP (privacy). The IP stays on the Home
                 // status card via markConnected.
                 updateNotification(getString(R.string.status_protected))
-                container.logStore.info(TAG, "Connected to ${server.zone} ($serverIp)")
+                container.logStore.info(
+                    TAG,
+                    "Connected via ${backend.name}" +
+                        (server?.let { " to ${it.zone} ($serverIp)" } ?: "")
+                )
 
                 startNotificationUpdates(settings)
-                startWatchdog(settings, server)
+                startWatchdog(settings)
             } catch (e: Throwable) {
                 // A cancelled job (superseded by a newer connect,
                 // or a user disconnect) owns no teardown here —
@@ -397,7 +540,10 @@ class UnbarVpnService : VpnService() {
                 // 1.0.15: not effective for a DNS-tunnel app), so a
                 // failed connect never leaves a TUN behind.
                 stopHevTunnel()
-                stopGoBridge()
+                // The backend stop is dispatched on the backend that
+                // was being started (runningBackend): the Go core for
+                // UNBAR_DNS, the Aether job for AETHER.
+                stopBackend()
                 closeTunInterfaceWhenStopped()
                 // (1.0.38, c): retry once with backoff instead of
                 // failing immediately — a transient failure (e.g.
@@ -528,8 +674,18 @@ class UnbarVpnService : VpnService() {
         }
     }
 
-    private fun startWatchdog(settings: AppSettings, server: ServerEntity) {
+    private fun startWatchdog(settings: AppSettings) {
         watchdogJob?.cancel()
+        // Aether has no Go core to inspect: its health signal is a
+        // real SOCKS5 CONNECT through Aether itself. The DNS
+        // watchdog below (Go stats, resolver paths, dial errors) does
+        // not apply to it, so the Aether backend gets its own,
+        // smaller watchdog with the same cadence and the same
+        // two-failure teardown rule.
+        if (runningBackend == VpnBackend.AETHER) {
+            startAetherWatchdog()
+            return
+        }
         watchdogJob = serviceScope.launch {
             // Data-plane health check (diagnostic only): in VPN mode the
             // tunnel can report CONNECTED while no data reaches apps
@@ -750,6 +906,64 @@ class UnbarVpnService : VpnService() {
         }
     }
 
+    // Aether watchdog: the same 20s cadence and the same
+    // two-consecutive-failure teardown as the DNS watchdog above,
+    // but the health signal is a real SOCKS5 CONNECT through
+    // Aether's own loopback listener (Aether's FFI exposes no Go
+    // stats, no resolver paths and no stream counters). A failed
+    // probe re-tests once after 5s, exactly like the DNS path, so a
+    // transient blip never tears the tunnel down.
+    private fun startAetherWatchdog() {
+        watchdogJob = serviceScope.launch {
+            var consecutiveFailures = 0
+            while (isActive && !userRequestedStop) {
+                delay(20_000L)
+
+                // Offline pause: the Aether job is stopped while
+                // paused, so the probe would fail on every tick and
+                // the teardown would fire into a dead network.
+                if (networkPaused) {
+                    consecutiveFailures = 0
+                    continue
+                }
+
+                // DIAGNOSTIC: the bridge counters are the only byte
+                // totals available for Aether (its FFI has none).
+                HevSocks5Tunnel.getStats()?.let { hs ->
+                    container.logStore.info(
+                        "AetherStats",
+                        "bridge tx=${hs.txBytes}B (${hs.txPackets}pkts) rx=${hs.rxBytes}B (${hs.rxPackets}pkts)"
+                    )
+                }
+
+                val rtt = runCatching { AetherBackend.test() }.getOrDefault(-1L)
+                if (rtt < 0L && !userRequestedStop) {
+                    consecutiveFailures++
+                    if (consecutiveFailures < 2) {
+                        container.logStore.warn(TAG, "Aether health check failed (attempt $consecutiveFailures/2); re-testing in 5s")
+                        delay(5_000L)
+                        val retryRtt = runCatching { AetherBackend.test() }.getOrDefault(-1L)
+                        if (retryRtt >= 0L) {
+                            consecutiveFailures = 0
+                        } else {
+                            consecutiveFailures++
+                        }
+                    }
+                    if (consecutiveFailures >= 2 && !userRequestedStop) {
+                        container.logStore.warn(TAG, "Aether health check failed twice; attempting auto-reconnect")
+                        stopHevTunnel()
+                        stopAether()
+                        closeTunInterfaceWhenStopped()
+                        startTunnel()
+                        break
+                    }
+                } else {
+                    consecutiveFailures = 0
+                }
+            }
+        }
+    }
+
     private fun disconnectAndStop() {
         watchdogJob?.cancel()
         connectJob?.cancel()
@@ -792,10 +1006,15 @@ class UnbarVpnService : VpnService() {
             // runs.
             try {
                 val hevFuture = submitHevStop()
-                val goFuture = submitGoStop()
+                // The backend stop is dispatched on the backend that
+                // is actually running: the Go core for UNBAR_DNS, the
+                // Aether job for AETHER. The other backend was never
+                // started, so exactly one stop is submitted here.
+                val backendFuture = submitBackendStop()
+                val backendLabel = if (runningBackend == VpnBackend.AETHER) "Aether" else "Go bridge"
                 val deadlineMs = System.currentTimeMillis() + 5_000L
                 awaitStopFuture(hevFuture, (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L), "Bridge")
-                awaitStopFuture(goFuture, (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L), "Go bridge")
+                awaitStopFuture(backendFuture, (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L), backendLabel)
                 container.logStore.info(TAG, "Disconnected")
             } finally {
                 closeTunInterfaceWhenStopped()
@@ -915,7 +1134,7 @@ class UnbarVpnService : VpnService() {
             if (!hasActiveNetwork()) return@launch
             // Same stop/start order as the watchdog's reconnect.
             stopHevTunnel()
-            stopGoBridge()
+            stopBackend()
             closeTunInterfaceWhenStopped()
             startTunnel()
         }
@@ -946,7 +1165,7 @@ class UnbarVpnService : VpnService() {
             if (!networkPaused || userRequestedStop) return@launch
             stopHevTunnel()
             if (!networkPaused || userRequestedStop) return@launch
-            stopGoBridge()
+            stopBackend()
             if (!networkPaused || userRequestedStop) return@launch
             closeTunInterfaceWhenStopped()
             if (!networkPaused || userRequestedStop) return@launch
@@ -1086,14 +1305,52 @@ class UnbarVpnService : VpnService() {
         }
     }
 
-    // Fire-and-forget Go stop for teardown paths that must never
-    // block (onDestroy runs on the main thread): submit and return
-    // at once. The stop thread finishes in the background.
-    private fun stopGoBridgeAsync() {
-        try {
-            goStopExecutor.submit { runCatching { container.tunnelManager.bridge.stop() } }
+    // ------------------------------------------------------------------
+    // Backend dispatch (Aether vs the Go DNS core)
+    //
+    // Both backends sit behind the SAME service lifecycle, TUN and
+    // hev bridge; only the data-plane backend differs. Every
+    // teardown path goes through stopBackend() / submitBackendStop()
+    // / stopBackendAsync() so a stop is never routed to the wrong
+    // backend (e.g. stopping the Go core while Aether is running).
+    // The dispatch is on runningBackend — the backend of the tunnel
+    // that is actually live — not on the current setting.
+    // ------------------------------------------------------------------
+
+    // Stop the running backend and wait at most timeoutMs.
+    private fun stopBackend(timeoutMs: Long = 5_000L): Boolean {
+        return awaitStopFuture(submitBackendStop(), timeoutMs, "Backend")
+    }
+
+    // Submit the running backend's stop to its own dedicated thread
+    // without waiting.
+    private fun submitBackendStop(): Future<*>? {
+        return when (runningBackend) {
+            VpnBackend.UNBAR_DNS -> submitGoStop()
+            VpnBackend.AETHER -> submitAetherStop()
+        }
+    }
+
+    // Fire-and-forget backend stop for teardown paths that must
+    // never block (onDestroy runs on the main thread): submit and
+    // return at once. The stop thread finishes in the background.
+    private fun stopBackendAsync() {
+        submitBackendStop()
+    }
+
+    // Stop the Aether job (cancel + wait for the wind-down + free
+    // the job handle). The native calls can block, so they run on
+    // the dedicated aether-stop thread, exactly like the bridge
+    // and Go stops above.
+    private fun stopAether(timeoutMs: Long = 5_000L): Boolean {
+        return awaitStopFuture(submitAetherStop(), timeoutMs, "Aether")
+    }
+
+    private fun submitAetherStop(): Future<*>? {
+        return try {
+            aetherStopExecutor.submit { runCatching { AetherBackend.stop() } }
         } catch (_: Exception) {
-            // Executor shut down already; nothing to stop.
+            null
         }
     }
 

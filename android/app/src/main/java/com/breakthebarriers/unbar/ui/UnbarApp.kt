@@ -389,6 +389,7 @@ UnbarTheme(themeMode = themeMode) {
                     // itself, inside its destination — a toggle
                     // recomposes Settings only, not the root.
                     val settings by viewModel.settings.collectAsStateWithLifecycle()
+                    val aetherAvailable by viewModel.aetherAvailable.collectAsStateWithLifecycle()
                     SettingsScreen(
                         settings = settings,
                         socksPasswordFlow = viewModel.socksPassword,
@@ -401,6 +402,8 @@ UnbarTheme(themeMode = themeMode) {
                         onResumeScan = viewModel::resumeScan,
                         onRefreshSystemStatuses = viewModel::refreshSystemStatuses,
                         onSetConnectionMode = viewModel::setConnectionMode,
+                        onSetVpnBackend = viewModel::setVpnBackend,
+                        aetherAvailable = aetherAvailable,
                         onSetResolverConfig = viewModel::setResolverConfig,
                         onImportResolverList = viewModel::importResolverList,
                         onClearImportedResolvers = viewModel::clearImportedResolvers,

@@ -5,6 +5,16 @@ enum class ConnectionMode {
     SOCKS
 }
 
+// The data-plane backend behind the same VpnService/connection
+// lifecycle. UNBAR_DNS is the original Go/Soar DNS tunnel and
+// remains the default; AETHER is the optional Cloudflare WARP
+// client (Aether) exposed as a local SOCKS5 proxy and bridged to
+// the Android TUN by the same hev-socks5-tunnel library.
+enum class VpnBackend {
+    UNBAR_DNS,
+    AETHER
+}
+
 enum class ResolverMode {
     DISCOVERY,
     POOL,
@@ -177,6 +187,10 @@ data class DialErrorEntry(
 
 data class AppSettings(
     val connectionMode: ConnectionMode = ConnectionMode.VPN,
+    // Which tunnel core carries the connection. The DNS backend is
+    // the default so existing installs keep their exact behaviour;
+    // Aether is opt-in and only takes effect on the next connect.
+    val vpnBackend: VpnBackend = VpnBackend.UNBAR_DNS,
     val activeServerId: Long? = null,
     // Resolver Discovery only (Pool / Manual / Extra are gone).
     // (1.0.16): there is no on/off toggle or country field any
@@ -240,6 +254,7 @@ data class AppSettings(
 data class TunnelUiSnapshot(
     val status: TunnelStatus = TunnelStatus.DISCONNECTED,
     val mode: ConnectionMode = ConnectionMode.VPN,
+    val backend: VpnBackend = VpnBackend.UNBAR_DNS,
     val connectedServerName: String = "",
     val connectedServerZone: String = "",
     val connectedServerIp: String = "",

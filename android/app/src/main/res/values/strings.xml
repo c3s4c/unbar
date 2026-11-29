@@ -56,6 +56,14 @@
     <string name="latency_probe_dial">(dial)</string>
     <string name="mode_vpn">VPN mode</string>
     <string name="mode_socks">SOCKS mode</string>
+
+    <!-- Backend (data plane): the original Unbar DNS tunnel or the
+         optional Aether / Cloudflare WARP client. -->
+    <string name="backend_label">Backend</string>
+    <string name="backend_unbar_dns">Unbar DNS</string>
+    <string name="backend_aether">Aether (WARP)</string>
+    <string name="backend_explanation">The backend carries your traffic. The change applies on the next connect.</string>
+    <string name="backend_aether_unavailable">Aether is not available on this device (the native library is missing, or it needs a newer Android than this device runs).</string>
     <!-- (1.0.52): short labels for the status-card mode switcher — the
          full "VPN Mode" / "SOCKS Mode" strings do not fit the badge slot. -->
     <string name="mode_short_vpn">VPN</string>

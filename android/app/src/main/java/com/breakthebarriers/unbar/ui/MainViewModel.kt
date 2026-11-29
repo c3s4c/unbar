@@ -32,6 +32,8 @@ import com.breakthebarriers.unbar.model.PerAppRoutingMode
 import com.breakthebarriers.unbar.model.ResolverMode
 import com.breakthebarriers.unbar.model.TunnelStatus
 import com.breakthebarriers.unbar.model.TunnelUiSnapshot
+import com.breakthebarriers.unbar.model.VpnBackend
+import com.breakthebarriers.unbar.tunnel.AetherBackend
 import com.breakthebarriers.unbar.widget.UnbarWidgetUpdater
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -149,6 +151,14 @@ val notificationsAllowed: StateFlow<Boolean> = _notificationsAllowed.asStateFlow
 private val _isIgnoringBattery = MutableStateFlow(false)
 val isIgnoringBattery: StateFlow<Boolean> = _isIgnoringBattery.asStateFlow()
 
+// Whether the optional Aether backend is packaged in this build.
+// The native library (libaether.so + the JNI shim) is produced by
+// CI; a build without it (a local build, or a build that skips the
+// Aether step) reports "not included" in Settings instead of
+// failing at connect time.
+private val _aetherAvailable = MutableStateFlow(false)
+val aetherAvailable: StateFlow<Boolean> = _aetherAvailable.asStateFlow()
+
 val resolverScanStatus: StateFlow<ResolverScanStatus> = tunnelManager.resolverScanStatus
 
 // Latched connection error (before-release #2): the raw snapshot
@@ -162,6 +172,9 @@ private var latchedErrorClearJob: Job? = null
 init {
     viewModelScope.launch(Dispatchers.IO) {
         _socksPassword.value = runCatching { settingsRepo.getSocksPassword() }.getOrDefault("")
+    }
+    viewModelScope.launch(Dispatchers.IO) {
+        _aetherAvailable.value = runCatching { AetherBackend.isAvailable() }.getOrDefault(false)
     }
     refreshSystemStatuses()
     viewModelScope.launch {
@@ -682,6 +695,16 @@ private suspend fun refreshSubscriptionInternal(subscription: SubscriptionEntity
 // --- Settings mutators ---
 fun setConnectionMode(mode: ConnectionMode) {
     viewModelScope.launch { settingsRepo.setConnectionMode(mode) }
+}
+
+// Backend selection (Unbar DNS tunnel vs the optional Aether/WARP
+// client). Like MTU, the choice is stored immediately but only
+// takes effect on the NEXT connect: the running tunnel is never torn
+// down by a settings write. The service reads the setting fresh at
+// connect time and tears the previous backend down itself when the
+// backend changed (see UnbarVpnService.startTunnel).
+fun setVpnBackend(backend: VpnBackend) {
+    viewModelScope.launch { settingsRepo.setVpnBackend(backend) }
 }
 
 // (1.0.52): mode switch from the status-card segmented control.

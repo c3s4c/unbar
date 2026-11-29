@@ -112,6 +112,7 @@ import com.breakthebarriers.unbar.model.AppSettings
 import com.breakthebarriers.unbar.model.AppThemeMode
 import com.breakthebarriers.unbar.model.ConnectionMode
 import com.breakthebarriers.unbar.model.DiscoveryMode
+import com.breakthebarriers.unbar.model.VpnBackend
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -131,6 +132,12 @@ fun SettingsScreen(
     onResumeScan: () -> Unit,
     onRefreshSystemStatuses: () -> Unit,
     onSetConnectionMode: (ConnectionMode) -> Unit,
+    // Backend selection (Unbar DNS tunnel vs the optional
+    // Aether/WARP client). The choice is stored immediately and
+    // applies on the NEXT connect; aetherAvailable is false in a
+    // build that does not package the Aether native library.
+    onSetVpnBackend: (VpnBackend) -> Unit = {},
+    aetherAvailable: Boolean = false,
     onSetResolverConfig: (Boolean, DiscoveryMode, List<String>, String) -> Unit,
     onImportResolverList: (List<String>, String) -> Unit,
     onClearImportedResolvers: () -> Unit,
@@ -216,10 +223,13 @@ fun SettingsScreen(
         item(key = "connection") {
             ConnectionSection(
                 connectionMode = settings.connectionMode,
+                vpnBackend = settings.vpnBackend,
+                aetherAvailable = aetherAvailable,
                 tcpMode = settings.tcpMode,
                 mtu = settings.mtu,
                 maxAnswer = settings.maxAnswer,
                 onSetConnectionMode = onSetConnectionMode,
+                onSetVpnBackend = onSetVpnBackend,
                 onSetTcpMode = onSetTcpMode,
                 onSetMtu = onSetMtu,
                 onSetMaxAnswer = onSetMaxAnswer
@@ -325,15 +335,60 @@ fun SettingsScreen(
 @Composable
 private fun ConnectionSection(
     connectionMode: ConnectionMode,
+    vpnBackend: VpnBackend,
+    aetherAvailable: Boolean,
     tcpMode: Boolean,
     mtu: Int,
     maxAnswer: Int,
     onSetConnectionMode: (ConnectionMode) -> Unit,
+    onSetVpnBackend: (VpnBackend) -> Unit,
     onSetTcpMode: (Boolean) -> Unit,
     onSetMtu: (Int) -> Unit,
     onSetMaxAnswer: (Int) -> Unit
 ) {
     SettingsCard(title = stringResource(R.string.section_connection)) {
+        // Backend (data plane): the original Unbar DNS tunnel
+        // (default) or the optional Aether/Cloudflare-WARP client.
+        // The choice applies on the NEXT connect; the running
+        // tunnel is never torn down by this tap.
+        Text(
+            text = stringResource(R.string.backend_label),
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            UnbarFilterChip(
+                selected = vpnBackend == VpnBackend.UNBAR_DNS,
+                onClick = { onSetVpnBackend(VpnBackend.UNBAR_DNS) },
+                label = { Text(stringResource(R.string.backend_unbar_dns)) }
+            )
+            UnbarFilterChip(
+                selected = vpnBackend == VpnBackend.AETHER,
+                onClick = { onSetVpnBackend(VpnBackend.AETHER) },
+                label = { Text(stringResource(R.string.backend_aether)) }
+            )
+        }
+        Text(
+            text = stringResource(R.string.backend_explanation),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (!aetherAvailable) {
+            // The native library is not in this APK (or cannot be
+            // loaded on this device): say so here instead of failing
+            // at connect time with a native library error. The chip
+            // stays tappable so the choice is not silently changed —
+            // the warning is the same whether or not Aether is the
+            // selected backend.
+            Text(
+                text = stringResource(R.string.backend_aether_unavailable),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             UnbarFilterChip(
                 selected = connectionMode == ConnectionMode.VPN,

@@ -56,6 +56,14 @@
     <string name="latency_probe_dial">(dial)</string>
     <string name="mode_vpn">حالت VPN</string>
     <string name="mode_socks">حالت SOCKS</string>
+
+    <!-- Backend (data plane): the original Unbar DNS tunnel or the
+         optional Aether / Cloudflare WARP client. -->
+    <string name="backend_label">بک‌اند</string>
+    <string name="backend_unbar_dns">DNS اونبار</string>
+    <string name="backend_aether">Aether (WARP)</string>
+    <string name="backend_explanation">بک‌اند ترافیک شما را منتقل می‌کند. تغییر از اتصال بعدی اعمال می‌شود.</string>
+    <string name="backend_aether_unavailable">Aether روی این دستگاه در دسترس نیست (کتابخانه‌ی نیتیو موجود نیست، یا به اندرویدی جدیدتر از این دستگاه نیاز دارد).</string>
     <!-- (1.0.52): short labels for the status-card mode switcher — the
          full "حالت VPN" / "حالت SOCKS" strings do not fit the badge slot. -->
     <string name="mode_short_vpn">VPN</string>

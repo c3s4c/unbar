@@ -242,9 +242,25 @@ xcodebuild -project Unbar.xcodeproj -scheme Unbar \
 متن کامل در LICENSE. اجزای وندور شده (Soar و hev-socks5-tunnel) لایسنس خودشان
 را دارند — THIRD_PARTY.md.
 
+بک‌اند اختیاری Aether (کلاینت WARP) تحت لایسنس AGPL-3.0-only است. وقتی
+Aether در یک APK وجود دارد، آن APK یک «works combined» است و باید تحت
+AGPL-3.0 منتشر شود (یعنی سورس کاملِ Unbar + Aether + اسکریپت‌های ساخت باید
+همراهش ارائه شود). جزئیات در [AETHER_INTEGRATION.md](AETHER_INTEGRATION.md).
+
 ## اطلاعیه‌های third-party
 
 این ریپو دو کامپوننت vendored دارد: تونل Soar (`third_party/soar`) و پل hev-socks5-tunnel (`android/app/src/main/cpp/hev-socks5-tunnel-src`). مجوزهای هر دو در فایل [THIRD_PARTY.md](THIRD_PARTY.md) آمده است.
+
+کامپوننت اختیاری دیگر، Aether است (https://github.com/CluvexStudio/Aether)، که
+در ریپو vendored نمی‌شود: در CI از یک revision پین‌شده ساخته می‌شود و به‌صورت
+`libaether.so` در `android/app/src/main/jniLibs/` قرار می‌گیرد (در گیت کامیت
+نمی‌شود). اپلیکیشن این کتابخانه را در زمان اجرا (`dlopen`) بارگذاری می‌کند،
+پس نسخه‌ای که آن را ندارد فقط بک‌اند DNS را ارائه می‌دهد. کتابخانه برای
+همان حداقل API خود اپ (۲۱) ساخته می‌شود تا روی همهٔ دستگاه‌های پشتیبانی‌شده
+بارگذاری شود؛ اگر آن ساخت کامپایل نشود، CI به API ۲۹ — همان سطحی که خود
+Aether استفاده می‌کند — برمی‌گردد و در آن حالت بک‌اند Aether به اندروید ۱۰
+به بالا نیاز دارد. لایسنس آن AGPL-3.0-only است —
+[AETHER_INTEGRATION.md](AETHER_INTEGRATION.md).
 
 ## حمایت مالی
 
@@ -487,9 +503,25 @@ license. "Unbar" and "Break The Barriers" names and logos are trademarks of
 Break The Barriers. Full text in LICENSE. Vendored components (Soar and
 hev-socks5-tunnel) keep their own licenses — see THIRD_PARTY.md.
 
+The optional Aether backend (a WARP client) is licensed **AGPL-3.0-only**. When
+an APK contains Aether, that APK is a combined work and must be distributed
+under the AGPL-3.0 — the complete corresponding source (Unbar + Aether + the
+build scripts) has to be offered with it. See
+[AETHER_INTEGRATION.md](AETHER_INTEGRATION.md).
+
 ## Third-party notices
 
 This repo vendors two components: the Soar tunnel (`third_party/soar`) and the hev-socks5-tunnel bridge (`android/app/src/main/cpp/hev-socks5-tunnel-src`). Their licenses are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+
+A third, optional component is Aether (https://github.com/CluvexStudio/Aether).
+It is not vendored: CI builds it from a pinned revision into `libaether.so` under
+`android/app/src/main/jniLibs/` (never committed). The app loads that library at
+runtime (`dlopen`), so a build without it simply ships the DNS backend only.
+The library is built for the app's own minimum API level (21), so it loads on
+every device Unbar supports; if that build does not compile, CI falls back to
+API 29 — the level upstream Aether itself uses — and the Aether backend then
+needs Android 10 or newer. Its license is AGPL-3.0-only — see
+[AETHER_INTEGRATION.md](AETHER_INTEGRATION.md).
 
 ## Donate
 
