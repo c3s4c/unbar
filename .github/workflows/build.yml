@@ -118,7 +118,7 @@ jobs:
         id: ndk
         uses: nttld/setup-ndk@v1
         with:
-          ndk-version: 27.2.12479018
+          ndk-version: r27c
 
       - name: Install Rust (Aether build)
         uses: dtolnay/rust-toolchain@stable
