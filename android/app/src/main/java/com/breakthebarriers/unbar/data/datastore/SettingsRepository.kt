@@ -11,6 +11,13 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.breakthebarriers.unbar.data.security.SocksPasswordStore
+import com.breakthebarriers.unbar.model.AetherIpVersion
+import com.breakthebarriers.unbar.model.AetherLogLevel
+import com.breakthebarriers.unbar.model.AetherNoise
+import com.breakthebarriers.unbar.model.AetherProtocol
+import com.breakthebarriers.unbar.model.AetherScanMode
+import com.breakthebarriers.unbar.model.AetherSettings
+import com.breakthebarriers.unbar.model.AetherTransport
 import com.breakthebarriers.unbar.model.AppLanguage
 import com.breakthebarriers.unbar.model.AppSettings
 import com.breakthebarriers.unbar.model.AppThemeMode
@@ -24,6 +31,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 
 private val Context.unbarDataStore: DataStore<Preferences> by preferencesDataStore(name = "unbar_settings")
 
@@ -34,6 +42,13 @@ class SettingsRepository(
     companion object {
         private const val LANGUAGE_PREFS_NAME = "unbar_language"
         private const val LANGUAGE_PREFS_KEY = "language"
+
+        /**
+         * The bundled default Aether profile — a settings set, not an
+         * Aether identity file. `aether.toml` is written by Aether
+         * itself and is never touched by Unbar.
+         */
+        private const val AETHER_DEFAULTS_ASSET = "aether/default-profile.json"
 
         /**
          * Synchronous best-effort read of the stored app language, for
@@ -113,6 +128,31 @@ class SettingsRepository(
         val IMPORTED_RESOLVERS = stringPreferencesKey("imported_resolvers")
         val IMPORT_FILE_NAME = stringPreferencesKey("import_file_name")
         val IMPORTED_AT_MS = longPreferencesKey("imported_at_ms")
+
+        // Aether (Cloudflare WARP) backend settings. The enum values
+        // are stored by their Kotlin name (MASQUE, H3, BALANCED, ...),
+        // exactly like VPN_BACKEND above; the Aether wire values are
+        // produced later, by the argument builder.
+        val AETHER_PROTOCOL = stringPreferencesKey("aether_protocol")
+        val AETHER_TRANSPORT = stringPreferencesKey("aether_transport")
+        val AETHER_SCAN_MODE = stringPreferencesKey("aether_scan_mode")
+        val AETHER_NOIZE = stringPreferencesKey("aether_noize")
+        val AETHER_IP_VERSION = stringPreferencesKey("aether_ip_version")
+        val AETHER_QUICK_RECONNECT = booleanPreferencesKey("aether_quick_reconnect")
+        val AETHER_DATA_CHECK = booleanPreferencesKey("aether_data_check")
+        val AETHER_FRAGMENT = booleanPreferencesKey("aether_fragment")
+        val AETHER_FRAGMENT_SIZE = stringPreferencesKey("aether_fragment_size")
+        val AETHER_FRAGMENT_DELAY = stringPreferencesKey("aether_fragment_delay")
+        val AETHER_PEER = stringPreferencesKey("aether_peer")
+        val AETHER_WG_PEER = stringPreferencesKey("aether_wg_peer")
+        val AETHER_GOOL_PEER = stringPreferencesKey("aether_gool_peer")
+        val AETHER_MIM_OUTER_PEER = stringPreferencesKey("aether_mim_outer_peer")
+        val AETHER_MIM_INNER_PEER = stringPreferencesKey("aether_mim_inner_peer")
+        val AETHER_KEEPALIVE_SECS = intPreferencesKey("aether_keepalive_secs")
+        val AETHER_VALIDATE_SECS = intPreferencesKey("aether_validate_secs")
+        val AETHER_STARTUP_SECS = intPreferencesKey("aether_startup_secs")
+        val AETHER_RECONNECT_SECS = intPreferencesKey("aether_reconnect_secs")
+        val AETHER_LOG_LEVEL = stringPreferencesKey("aether_log_level")
     }
 
     val settingsFlow: Flow<AppSettings> = context.unbarDataStore.data.map { prefs ->
@@ -140,6 +180,7 @@ class SettingsRepository(
             // Missing/unknown values (including every pre-Aether
             // install) read back as the original DNS backend.
             vpnBackend = parseEnum(prefs[Keys.VPN_BACKEND], VpnBackend.UNBAR_DNS),
+            aether = readAetherSettings(prefs),
             activeServerId = prefs[Keys.ACTIVE_SERVER_ID]?.takeIf { it > 0L },
             discoveryEnabled = prefs[Keys.DISCOVERY_ENABLED] ?: true,
             discoveryMode = migratedMode,
@@ -175,6 +216,36 @@ class SettingsRepository(
         prefs[Keys.AUTO_UPDATE_SUBSCRIPTIONS] ?: false
     }
 
+    /**
+     * The Aether backend's settings, read from DataStore. Every
+     * missing or unknown value falls back to the Aether default, so
+     * an install that predates these settings — or a DataStore that
+     * was written by a newer version — never reads back as a broken
+     * profile.
+     */
+    private fun readAetherSettings(prefs: Preferences): AetherSettings = AetherSettings(
+        protocol = parseEnum(prefs[Keys.AETHER_PROTOCOL], AetherProtocol.MASQUE),
+        transport = parseEnum(prefs[Keys.AETHER_TRANSPORT], AetherTransport.H3),
+        scanMode = parseEnum(prefs[Keys.AETHER_SCAN_MODE], AetherScanMode.BALANCED),
+        noise = parseEnum(prefs[Keys.AETHER_NOIZE], AetherNoise.BALANCED),
+        ipVersion = parseEnum(prefs[Keys.AETHER_IP_VERSION], AetherIpVersion.V4),
+        quickReconnect = prefs[Keys.AETHER_QUICK_RECONNECT] ?: true,
+        dataCheck = prefs[Keys.AETHER_DATA_CHECK] ?: true,
+        fragment = prefs[Keys.AETHER_FRAGMENT] ?: false,
+        fragmentSize = prefs[Keys.AETHER_FRAGMENT_SIZE].orEmpty(),
+        fragmentDelay = prefs[Keys.AETHER_FRAGMENT_DELAY].orEmpty(),
+        peer = prefs[Keys.AETHER_PEER].orEmpty(),
+        wgPeer = prefs[Keys.AETHER_WG_PEER].orEmpty(),
+        goolPeer = prefs[Keys.AETHER_GOOL_PEER].orEmpty(),
+        mimOuterPeer = prefs[Keys.AETHER_MIM_OUTER_PEER].orEmpty(),
+        mimInnerPeer = prefs[Keys.AETHER_MIM_INNER_PEER].orEmpty(),
+        keepaliveSecs = (prefs[Keys.AETHER_KEEPALIVE_SECS] ?: 0).coerceAtLeast(0),
+        validateSecs = (prefs[Keys.AETHER_VALIDATE_SECS] ?: 0).coerceAtLeast(0),
+        startupSecs = (prefs[Keys.AETHER_STARTUP_SECS] ?: 0).coerceAtLeast(0),
+        reconnectSecs = (prefs[Keys.AETHER_RECONNECT_SECS] ?: 0).coerceAtLeast(0),
+        logLevel = parseEnum(prefs[Keys.AETHER_LOG_LEVEL], AetherLogLevel.INFO)
+    )
+
     suspend fun current(): AppSettings = settingsFlow.first()
 
     suspend fun setConnectionMode(mode: ConnectionMode) {
@@ -187,6 +258,196 @@ class SettingsRepository(
     suspend fun setVpnBackend(backend: VpnBackend) {
         context.unbarDataStore.edit { it[Keys.VPN_BACKEND] = backend.name }
     }
+
+    // --- Aether backend settings -------------------------------------
+    //
+    // Each setter writes one key and nothing else, so a tap on one
+    // chip never rewrites the rest of the profile. The values are
+    // validated here (not in the UI), so a bad value can never reach
+    // the Aether core.
+
+    suspend fun setAetherProtocol(protocol: AetherProtocol) {
+        context.unbarDataStore.edit { it[Keys.AETHER_PROTOCOL] = protocol.name }
+    }
+
+    suspend fun setAetherTransport(transport: AetherTransport) {
+        context.unbarDataStore.edit { it[Keys.AETHER_TRANSPORT] = transport.name }
+    }
+
+    suspend fun setAetherScanMode(mode: AetherScanMode) {
+        context.unbarDataStore.edit { it[Keys.AETHER_SCAN_MODE] = mode.name }
+    }
+
+    suspend fun setAetherNoise(noise: AetherNoise) {
+        context.unbarDataStore.edit { it[Keys.AETHER_NOIZE] = noise.name }
+    }
+
+    suspend fun setAetherIpVersion(version: AetherIpVersion) {
+        context.unbarDataStore.edit { it[Keys.AETHER_IP_VERSION] = version.name }
+    }
+
+    suspend fun setAetherQuickReconnect(enabled: Boolean) {
+        context.unbarDataStore.edit { it[Keys.AETHER_QUICK_RECONNECT] = enabled }
+    }
+
+    suspend fun setAetherDataCheck(enabled: Boolean) {
+        context.unbarDataStore.edit { it[Keys.AETHER_DATA_CHECK] = enabled }
+    }
+
+    suspend fun setAetherFragment(enabled: Boolean) {
+        context.unbarDataStore.edit { it[Keys.AETHER_FRAGMENT] = enabled }
+    }
+
+    // Fragment size (bytes) and delay (ms) accept a single number or
+    // a "min-max" range. Anything else is stored as empty, which
+    // means "Aether's own default" (8-16 bytes / 2-10 ms).
+    suspend fun setAetherFragmentSize(value: String) {
+        context.unbarDataStore.edit { it[Keys.AETHER_FRAGMENT_SIZE] = validFragmentSpec(value) }
+    }
+
+    suspend fun setAetherFragmentDelay(value: String) {
+        context.unbarDataStore.edit { it[Keys.AETHER_FRAGMENT_DELAY] = validFragmentSpec(value) }
+    }
+
+    suspend fun setAetherPeer(value: String) {
+        context.unbarDataStore.edit { it[Keys.AETHER_PEER] = value.trim() }
+    }
+
+    suspend fun setAetherWgPeer(value: String) {
+        context.unbarDataStore.edit { it[Keys.AETHER_WG_PEER] = value.trim() }
+    }
+
+    suspend fun setAetherGoolPeer(value: String) {
+        context.unbarDataStore.edit { it[Keys.AETHER_GOOL_PEER] = value.trim() }
+    }
+
+    suspend fun setAetherMimOuterPeer(value: String) {
+        context.unbarDataStore.edit { it[Keys.AETHER_MIM_OUTER_PEER] = value.trim() }
+    }
+
+    suspend fun setAetherMimInnerPeer(value: String) {
+        context.unbarDataStore.edit { it[Keys.AETHER_MIM_INNER_PEER] = value.trim() }
+    }
+
+    suspend fun setAetherKeepaliveSecs(value: Int) {
+        context.unbarDataStore.edit { it[Keys.AETHER_KEEPALIVE_SECS] = value.coerceAtLeast(0) }
+    }
+
+    suspend fun setAetherValidateSecs(value: Int) {
+        context.unbarDataStore.edit { it[Keys.AETHER_VALIDATE_SECS] = value.coerceAtLeast(0) }
+    }
+
+    suspend fun setAetherStartupSecs(value: Int) {
+        context.unbarDataStore.edit { it[Keys.AETHER_STARTUP_SECS] = value.coerceAtLeast(0) }
+    }
+
+    suspend fun setAetherReconnectSecs(value: Int) {
+        context.unbarDataStore.edit { it[Keys.AETHER_RECONNECT_SECS] = value.coerceAtLeast(0) }
+    }
+
+    suspend fun setAetherLogLevel(level: AetherLogLevel) {
+        context.unbarDataStore.edit { it[Keys.AETHER_LOG_LEVEL] = level.name }
+    }
+
+    /**
+     * Writes the bundled default profile (assets/aether/default-profile.json)
+     * into DataStore, but only for the keys that are still missing.
+     * A value the user has changed is never overwritten, and the
+     * function is safe to call on every start.
+     *
+     * The asset is the app's "default Aether config": it is a settings
+     * set, NOT an Aether identity file. `aether.toml` belongs to
+     * Aether itself and is never written by Unbar.
+     */
+    suspend fun seedAetherDefaults() {
+        val defaults = readAetherDefaultsAsset() ?: return
+        context.unbarDataStore.edit { prefs ->
+            if (prefs[Keys.AETHER_PROTOCOL] == null) prefs[Keys.AETHER_PROTOCOL] = defaults.protocol.name
+            if (prefs[Keys.AETHER_TRANSPORT] == null) prefs[Keys.AETHER_TRANSPORT] = defaults.transport.name
+            if (prefs[Keys.AETHER_SCAN_MODE] == null) prefs[Keys.AETHER_SCAN_MODE] = defaults.scanMode.name
+            if (prefs[Keys.AETHER_NOIZE] == null) prefs[Keys.AETHER_NOIZE] = defaults.noise.name
+            if (prefs[Keys.AETHER_IP_VERSION] == null) prefs[Keys.AETHER_IP_VERSION] = defaults.ipVersion.name
+            if (prefs[Keys.AETHER_QUICK_RECONNECT] == null) prefs[Keys.AETHER_QUICK_RECONNECT] = defaults.quickReconnect
+            if (prefs[Keys.AETHER_DATA_CHECK] == null) prefs[Keys.AETHER_DATA_CHECK] = defaults.dataCheck
+            if (prefs[Keys.AETHER_FRAGMENT] == null) prefs[Keys.AETHER_FRAGMENT] = defaults.fragment
+            if (prefs[Keys.AETHER_FRAGMENT_SIZE] == null) prefs[Keys.AETHER_FRAGMENT_SIZE] = defaults.fragmentSize
+            if (prefs[Keys.AETHER_FRAGMENT_DELAY] == null) prefs[Keys.AETHER_FRAGMENT_DELAY] = defaults.fragmentDelay
+            if (prefs[Keys.AETHER_PEER] == null) prefs[Keys.AETHER_PEER] = defaults.peer
+            if (prefs[Keys.AETHER_WG_PEER] == null) prefs[Keys.AETHER_WG_PEER] = defaults.wgPeer
+            if (prefs[Keys.AETHER_GOOL_PEER] == null) prefs[Keys.AETHER_GOOL_PEER] = defaults.goolPeer
+            if (prefs[Keys.AETHER_MIM_OUTER_PEER] == null) prefs[Keys.AETHER_MIM_OUTER_PEER] = defaults.mimOuterPeer
+            if (prefs[Keys.AETHER_MIM_INNER_PEER] == null) prefs[Keys.AETHER_MIM_INNER_PEER] = defaults.mimInnerPeer
+            if (prefs[Keys.AETHER_KEEPALIVE_SECS] == null) prefs[Keys.AETHER_KEEPALIVE_SECS] = defaults.keepaliveSecs
+            if (prefs[Keys.AETHER_VALIDATE_SECS] == null) prefs[Keys.AETHER_VALIDATE_SECS] = defaults.validateSecs
+            if (prefs[Keys.AETHER_STARTUP_SECS] == null) prefs[Keys.AETHER_STARTUP_SECS] = defaults.startupSecs
+            if (prefs[Keys.AETHER_RECONNECT_SECS] == null) prefs[Keys.AETHER_RECONNECT_SECS] = defaults.reconnectSecs
+            if (prefs[Keys.AETHER_LOG_LEVEL] == null) prefs[Keys.AETHER_LOG_LEVEL] = defaults.logLevel.name
+        }
+    }
+
+    /**
+     * Clears every Aether setting and re-seeds it from the bundled
+     * default profile — the "Reset to defaults" action in Settings.
+     */
+    suspend fun resetAetherSettings() {
+        context.unbarDataStore.edit { prefs ->
+            prefs.remove(Keys.AETHER_PROTOCOL)
+            prefs.remove(Keys.AETHER_TRANSPORT)
+            prefs.remove(Keys.AETHER_SCAN_MODE)
+            prefs.remove(Keys.AETHER_NOIZE)
+            prefs.remove(Keys.AETHER_IP_VERSION)
+            prefs.remove(Keys.AETHER_QUICK_RECONNECT)
+            prefs.remove(Keys.AETHER_DATA_CHECK)
+            prefs.remove(Keys.AETHER_FRAGMENT)
+            prefs.remove(Keys.AETHER_FRAGMENT_SIZE)
+            prefs.remove(Keys.AETHER_FRAGMENT_DELAY)
+            prefs.remove(Keys.AETHER_PEER)
+            prefs.remove(Keys.AETHER_WG_PEER)
+            prefs.remove(Keys.AETHER_GOOL_PEER)
+            prefs.remove(Keys.AETHER_MIM_OUTER_PEER)
+            prefs.remove(Keys.AETHER_MIM_INNER_PEER)
+            prefs.remove(Keys.AETHER_KEEPALIVE_SECS)
+            prefs.remove(Keys.AETHER_VALIDATE_SECS)
+            prefs.remove(Keys.AETHER_STARTUP_SECS)
+            prefs.remove(Keys.AETHER_RECONNECT_SECS)
+            prefs.remove(Keys.AETHER_LOG_LEVEL)
+        }
+        seedAetherDefaults()
+    }
+
+    /**
+     * The bundled default profile. A missing or unreadable asset is
+     * not an error: the Kotlin defaults (which are the same values)
+     * are used instead.
+     */
+    private fun readAetherDefaultsAsset(): AetherSettings? = runCatching {
+        val text = context.assets.open(AETHER_DEFAULTS_ASSET)
+            .bufferedReader()
+            .use { it.readText() }
+        val json = JSONObject(text)
+        AetherSettings(
+            protocol = parseEnum(json.optString("aether_protocol", AetherProtocol.MASQUE.name), AetherProtocol.MASQUE),
+            transport = parseEnum(json.optString("aether_transport", AetherTransport.H3.name), AetherTransport.H3),
+            scanMode = parseEnum(json.optString("aether_scan_mode", AetherScanMode.BALANCED.name), AetherScanMode.BALANCED),
+            noise = parseEnum(json.optString("aether_noize", AetherNoise.BALANCED.name), AetherNoise.BALANCED),
+            ipVersion = parseEnum(json.optString("aether_ip_version", AetherIpVersion.V4.name), AetherIpVersion.V4),
+            quickReconnect = json.optBoolean("aether_quick_reconnect", true),
+            dataCheck = json.optBoolean("aether_data_check", true),
+            fragment = json.optBoolean("aether_fragment", false),
+            fragmentSize = validFragmentSpec(json.optString("aether_fragment_size", "")),
+            fragmentDelay = validFragmentSpec(json.optString("aether_fragment_delay", "")),
+            peer = json.optString("aether_peer", "").trim(),
+            wgPeer = json.optString("aether_wg_peer", "").trim(),
+            goolPeer = json.optString("aether_gool_peer", "").trim(),
+            mimOuterPeer = json.optString("aether_mim_outer_peer", "").trim(),
+            mimInnerPeer = json.optString("aether_mim_inner_peer", "").trim(),
+            keepaliveSecs = json.optInt("aether_keepalive_secs", 0).coerceAtLeast(0),
+            validateSecs = json.optInt("aether_validate_secs", 0).coerceAtLeast(0),
+            startupSecs = json.optInt("aether_startup_secs", 0).coerceAtLeast(0),
+            reconnectSecs = json.optInt("aether_reconnect_secs", 0).coerceAtLeast(0),
+            logLevel = parseEnum(json.optString("aether_log_level", AetherLogLevel.INFO.name), AetherLogLevel.INFO)
+        )
+    }.getOrNull()
 
     suspend fun setActiveServerId(serverId: Long?) {
         context.unbarDataStore.edit {
@@ -352,6 +613,43 @@ class SettingsRepository(
     private inline fun <reified T : Enum<T>> parseEnum(raw: String?, default: T): T {
         if (raw == null) return default
         return runCatching { enumValueOf<T>(raw) }.getOrDefault(default)
+    }
+
+    /**
+     * A fragment size or delay: a single number of bytes/milliseconds,
+     * or a "min-max" range. Anything else becomes empty, which means
+     * "Aether's own default" (the flag is then not passed at all).
+     *
+     * The UI uses the same function, so the value it shows and the
+     * value it stores are always the same string — otherwise the
+     * field would keep "saving" the same normalized value over and
+     * over.
+     */
+    private fun validFragmentSpec(raw: String): String = normalizeAetherFragmentSpec(raw)
+}
+
+/**
+ * Normalizes an Aether fragment size or delay: a single number of
+ * bytes/milliseconds, or a "min-max" range. Anything else becomes
+ * empty, which means "Aether's own default" (the flag is then not
+ * passed to the core at all).
+ *
+ * The same function is used by the Settings field and by the
+ * repository, so the text the user sees and the text that is stored
+ * are always identical.
+ */
+fun normalizeAetherFragmentSpec(raw: String): String {
+    val text = raw.trim()
+    if (text.isEmpty()) return ""
+    val parts = text.split('-').map { it.trim() }
+    if (parts.size !in 1..2) return ""
+    if (parts.any { it.isEmpty() || it.any { ch -> !ch.isDigit() } }) return ""
+    val numbers = parts.map { it.toIntOrNull() ?: return "" }
+    if (numbers.any { it <= 0 }) return ""
+    return if (numbers.size == 2 && numbers[0] > numbers[1]) {
+        "${numbers[1]}-${numbers[0]}"
+    } else {
+        parts.joinToString("-")
     }
 }
 

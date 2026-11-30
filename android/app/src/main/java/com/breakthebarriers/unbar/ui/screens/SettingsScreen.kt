@@ -99,6 +99,7 @@ import com.breakthebarriers.unbar.data.datastore.MANUAL_MAX_ANSWER_OPTIONS
 import com.breakthebarriers.unbar.data.datastore.ResolverHealthStore
 import com.breakthebarriers.unbar.data.datastore.droppedResolverTokens
 import com.breakthebarriers.unbar.data.datastore.expandedResolverCount
+import com.breakthebarriers.unbar.data.datastore.normalizeAetherFragmentSpec
 import com.breakthebarriers.unbar.data.datastore.normalizeResolvers
 import com.breakthebarriers.unbar.data.datastore.oversizeResolverRanges
 import com.breakthebarriers.unbar.data.tunnel.CoreTunnelBridge
@@ -107,6 +108,13 @@ import com.breakthebarriers.unbar.data.update.AppUpdateChecker
 import com.breakthebarriers.unbar.data.update.ReleaseInfo
 import com.breakthebarriers.unbar.data.update.UpdateCheckResult
 import com.breakthebarriers.unbar.data.update.UpdateFailureKind
+import com.breakthebarriers.unbar.model.AetherIpVersion
+import com.breakthebarriers.unbar.model.AetherLogLevel
+import com.breakthebarriers.unbar.model.AetherNoise
+import com.breakthebarriers.unbar.model.AetherProtocol
+import com.breakthebarriers.unbar.model.AetherScanMode
+import com.breakthebarriers.unbar.model.AetherSettings
+import com.breakthebarriers.unbar.model.AetherTransport
 import com.breakthebarriers.unbar.model.AppLanguage
 import com.breakthebarriers.unbar.model.AppSettings
 import com.breakthebarriers.unbar.model.AppThemeMode
@@ -138,6 +146,30 @@ fun SettingsScreen(
     // build that does not package the Aether native library.
     onSetVpnBackend: (VpnBackend) -> Unit = {},
     aetherAvailable: Boolean = false,
+    // Aether backend settings. They are inert while the DNS backend
+    // is the selected one, but they stay editable so the profile can
+    // be prepared before the backend is switched.
+    onSetAetherProtocol: (AetherProtocol) -> Unit = {},
+    onSetAetherTransport: (AetherTransport) -> Unit = {},
+    onSetAetherScanMode: (AetherScanMode) -> Unit = {},
+    onSetAetherNoise: (AetherNoise) -> Unit = {},
+    onSetAetherIpVersion: (AetherIpVersion) -> Unit = {},
+    onSetAetherQuickReconnect: (Boolean) -> Unit = {},
+    onSetAetherDataCheck: (Boolean) -> Unit = {},
+    onSetAetherFragment: (Boolean) -> Unit = {},
+    onSetAetherFragmentSize: (String) -> Unit = {},
+    onSetAetherFragmentDelay: (String) -> Unit = {},
+    onSetAetherPeer: (String) -> Unit = {},
+    onSetAetherWgPeer: (String) -> Unit = {},
+    onSetAetherGoolPeer: (String) -> Unit = {},
+    onSetAetherMimOuterPeer: (String) -> Unit = {},
+    onSetAetherMimInnerPeer: (String) -> Unit = {},
+    onSetAetherKeepaliveSecs: (Int) -> Unit = {},
+    onSetAetherValidateSecs: (Int) -> Unit = {},
+    onSetAetherStartupSecs: (Int) -> Unit = {},
+    onSetAetherReconnectSecs: (Int) -> Unit = {},
+    onSetAetherLogLevel: (AetherLogLevel) -> Unit = {},
+    onResetAetherSettings: () -> Unit = {},
     onSetResolverConfig: (Boolean, DiscoveryMode, List<String>, String) -> Unit,
     onImportResolverList: (List<String>, String) -> Unit,
     onClearImportedResolvers: () -> Unit,
@@ -236,7 +268,37 @@ fun SettingsScreen(
             )
         }
 
-        // 2. Resolvers — Built-in or Custom only. No on/off toggle,
+        // 2. Aether (Cloudflare WARP) — the optional backend's own
+        // settings. It sits right after the Connection card, where the
+        // backend itself is chosen.
+        item(key = "aether") {
+            AetherSection(
+                settings = settings.aether,
+                onSetProtocol = onSetAetherProtocol,
+                onSetTransport = onSetAetherTransport,
+                onSetScanMode = onSetAetherScanMode,
+                onSetNoise = onSetAetherNoise,
+                onSetIpVersion = onSetAetherIpVersion,
+                onSetQuickReconnect = onSetAetherQuickReconnect,
+                onSetDataCheck = onSetAetherDataCheck,
+                onSetFragment = onSetAetherFragment,
+                onSetFragmentSize = onSetAetherFragmentSize,
+                onSetFragmentDelay = onSetAetherFragmentDelay,
+                onSetPeer = onSetAetherPeer,
+                onSetWgPeer = onSetAetherWgPeer,
+                onSetGoolPeer = onSetAetherGoolPeer,
+                onSetMimOuterPeer = onSetAetherMimOuterPeer,
+                onSetMimInnerPeer = onSetAetherMimInnerPeer,
+                onSetKeepaliveSecs = onSetAetherKeepaliveSecs,
+                onSetValidateSecs = onSetAetherValidateSecs,
+                onSetStartupSecs = onSetAetherStartupSecs,
+                onSetReconnectSecs = onSetAetherReconnectSecs,
+                onSetLogLevel = onSetAetherLogLevel,
+                onResetDefaults = onResetAetherSettings
+            )
+        }
+
+        // 3. Resolvers — Built-in or Custom only. No on/off toggle,
         // no country field, no Save button: the built-in list is
         // always the internal Iranian resolvers, Custom is only the
         // field's resolvers, and every change saves immediately.
@@ -256,7 +318,11 @@ fun SettingsScreen(
                 onPauseScan = onPauseScan,
                 onResumeScan = onResumeScan,
                 scanUdpTcp = settings.scanUdpTcp,
-                onSetScanUdpTcp = onSetScanUdpTcp
+                onSetScanUdpTcp = onSetScanUdpTcp,
+                // The Aether backend carries the DNS inside the WARP
+                // tunnel: it has no resolvers of its own, so the scan
+                // has nothing to scan.
+                aetherBackend = settings.vpnBackend == VpnBackend.AETHER
             )
         }
 
@@ -504,6 +570,468 @@ private fun ConnectionSection(
     }
 }
 
+// The Aether backend's own settings. The card sits right after the
+// Connection card (where the backend itself is chosen) and is always
+// visible and editable: a profile can be prepared before the backend
+// is switched. The settings are inert while the DNS backend is
+// selected — the service reads them only when it starts Aether.
+//
+// The groups follow the flags the upstream Aether CLI actually has:
+// the transport only means something for MASQUE, the fragmentation is
+// an HTTP/2-over-TCP feature, the keepalive belongs to WireGuard and
+// the startup timeout to MASQUE. The hidden groups are not passed to
+// the core at all.
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AetherSection(
+    settings: AetherSettings,
+    onSetProtocol: (AetherProtocol) -> Unit,
+    onSetTransport: (AetherTransport) -> Unit,
+    onSetScanMode: (AetherScanMode) -> Unit,
+    onSetNoise: (AetherNoise) -> Unit,
+    onSetIpVersion: (AetherIpVersion) -> Unit,
+    onSetQuickReconnect: (Boolean) -> Unit,
+    onSetDataCheck: (Boolean) -> Unit,
+    onSetFragment: (Boolean) -> Unit,
+    onSetFragmentSize: (String) -> Unit,
+    onSetFragmentDelay: (String) -> Unit,
+    onSetPeer: (String) -> Unit,
+    onSetWgPeer: (String) -> Unit,
+    onSetGoolPeer: (String) -> Unit,
+    onSetMimOuterPeer: (String) -> Unit,
+    onSetMimInnerPeer: (String) -> Unit,
+    onSetKeepaliveSecs: (Int) -> Unit,
+    onSetValidateSecs: (Int) -> Unit,
+    onSetStartupSecs: (Int) -> Unit,
+    onSetReconnectSecs: (Int) -> Unit,
+    onSetLogLevel: (AetherLogLevel) -> Unit,
+    onResetDefaults: () -> Unit
+) {
+    SettingsCard(title = stringResource(R.string.section_aether)) {
+        // What the core will actually be started with, in one line.
+        Text(
+            text = stringResource(
+                R.string.aether_summary,
+                stringResource(aetherProtocolLabelRes(settings.protocol)),
+                stringResource(aetherTransportLabelRes(settings.protocol, settings.transport)),
+                stringResource(aetherScanLabelRes(settings.scanMode)),
+                stringResource(aetherNoiseLabelRes(settings.noise))
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = stringResource(R.string.aether_applies_on_reconnect),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = stringResource(R.string.aether_first_connect_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        // --- Protocol ---
+        Text(
+            text = stringResource(R.string.aether_protocol_label),
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            AetherProtocol.entries.forEach { protocol ->
+                UnbarFilterChip(
+                    selected = settings.protocol == protocol,
+                    onClick = { onSetProtocol(protocol) },
+                    label = { Text(stringResource(aetherProtocolLabelRes(protocol))) }
+                )
+            }
+        }
+        Text(
+            text = stringResource(R.string.aether_protocol_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        // --- MASQUE transport (the MASQUE family only) ---
+        if (settings.protocol == AetherProtocol.MASQUE ||
+            settings.protocol == AetherProtocol.MIM
+        ) {
+            Text(
+                text = stringResource(R.string.aether_transport_label),
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AetherTransport.entries.forEach { transport ->
+                    UnbarFilterChip(
+                        selected = settings.transport == transport,
+                        onClick = { onSetTransport(transport) },
+                        label = { Text(stringResource(aetherTransportValueRes(transport))) }
+                    )
+                }
+            }
+            Text(
+                text = stringResource(R.string.aether_transport_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        // --- Endpoint scan ---
+        Text(
+            text = stringResource(R.string.aether_scan_label),
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            AetherScanMode.entries.forEach { mode ->
+                UnbarFilterChip(
+                    selected = settings.scanMode == mode,
+                    onClick = { onSetScanMode(mode) },
+                    label = { Text(stringResource(aetherScanLabelRes(mode))) }
+                )
+            }
+        }
+        Text(
+            text = stringResource(R.string.aether_scan_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        // --- Noise profile ---
+        Text(
+            text = stringResource(R.string.aether_noise_label),
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            AetherNoise.entries.forEach { noise ->
+                UnbarFilterChip(
+                    selected = settings.noise == noise,
+                    onClick = { onSetNoise(noise) },
+                    label = { Text(stringResource(aetherNoiseLabelRes(noise))) }
+                )
+            }
+        }
+        Text(
+            text = stringResource(R.string.aether_noise_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        // --- IP version ---
+        Text(
+            text = stringResource(R.string.aether_ip_label),
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            AetherIpVersion.entries.forEach { version ->
+                UnbarFilterChip(
+                    selected = settings.ipVersion == version,
+                    onClick = { onSetIpVersion(version) },
+                    label = { Text(stringResource(aetherIpLabelRes(version))) }
+                )
+            }
+        }
+
+        // --- A pinned Cloudflare edge (one field, per protocol) ---
+        when (settings.protocol) {
+            AetherProtocol.WIREGUARD -> AetherTextField(
+                value = settings.wgPeer,
+                label = stringResource(R.string.aether_wg_peer_label),
+                hint = stringResource(R.string.aether_peer_hint),
+                normalize = { it.trim() },
+                onValueChange = onSetWgPeer
+            )
+            AetherProtocol.GOOL -> AetherTextField(
+                value = settings.goolPeer,
+                label = stringResource(R.string.aether_gool_peer_label),
+                hint = stringResource(R.string.aether_peer_hint),
+                normalize = { it.trim() },
+                onValueChange = onSetGoolPeer
+            )
+            AetherProtocol.MIM -> {
+                // MASQUE-in-MASQUE has two hops, and Aether refuses
+                // to run them through the same address.
+                AetherTextField(
+                    value = settings.mimOuterPeer,
+                    label = stringResource(R.string.aether_mim_outer_peer_label),
+                    hint = stringResource(R.string.aether_mim_peer_hint),
+                    normalize = { it.trim() },
+                    onValueChange = onSetMimOuterPeer
+                )
+                AetherTextField(
+                    value = settings.mimInnerPeer,
+                    label = stringResource(R.string.aether_mim_inner_peer_label),
+                    hint = stringResource(R.string.aether_mim_peer_hint),
+                    normalize = { it.trim() },
+                    onValueChange = onSetMimInnerPeer
+                )
+            }
+            else -> AetherTextField(
+                value = settings.peer,
+                label = stringResource(R.string.aether_peer_label),
+                hint = stringResource(R.string.aether_peer_hint),
+                normalize = { it.trim() },
+                onValueChange = onSetPeer
+            )
+        }
+
+        // --- HTTP/2 fragmentation (the MASQUE family over HTTP/2) ---
+        if ((settings.protocol == AetherProtocol.MASQUE ||
+            settings.protocol == AetherProtocol.MIM) &&
+            settings.transport == AetherTransport.H2
+        ) {
+            SwitchRow(
+                label = stringResource(R.string.aether_fragment_label),
+                checked = settings.fragment,
+                onCheckedChange = onSetFragment
+            )
+            if (settings.fragment) {
+                AetherTextField(
+                    value = settings.fragmentSize,
+                    label = stringResource(R.string.aether_fragment_size_label),
+                    hint = stringResource(R.string.aether_fragment_size_hint),
+                    normalize = { normalizeAetherFragmentSpec(it) },
+                    onValueChange = onSetFragmentSize
+                )
+                AetherTextField(
+                    value = settings.fragmentDelay,
+                    label = stringResource(R.string.aether_fragment_delay_label),
+                    hint = stringResource(R.string.aether_fragment_delay_hint),
+                    normalize = { normalizeAetherFragmentSpec(it) },
+                    onValueChange = onSetFragmentDelay
+                )
+                Text(
+                    text = stringResource(R.string.aether_fragment_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // --- Switches ---
+        SwitchRow(
+            label = stringResource(R.string.aether_quick_reconnect_label),
+            subtitle = stringResource(R.string.aether_quick_reconnect_note),
+            checked = settings.quickReconnect,
+            onCheckedChange = onSetQuickReconnect
+        )
+        SwitchRow(
+            label = stringResource(R.string.aether_data_check_label),
+            subtitle = stringResource(R.string.aether_data_check_note),
+            checked = settings.dataCheck,
+            onCheckedChange = onSetDataCheck
+        )
+
+        // --- Timers (0 = Aether's own default) ---
+        if (settings.protocol == AetherProtocol.WIREGUARD) {
+            AetherNumberField(
+                value = settings.keepaliveSecs,
+                label = stringResource(R.string.aether_keepalive_label),
+                onValueChange = onSetKeepaliveSecs
+            )
+        }
+        if (settings.protocol == AetherProtocol.MASQUE ||
+            settings.protocol == AetherProtocol.MIM ||
+            settings.protocol == AetherProtocol.WIREGUARD
+        ) {
+            AetherNumberField(
+                value = settings.validateSecs,
+                label = stringResource(R.string.aether_validate_label),
+                onValueChange = onSetValidateSecs
+            )
+            AetherNumberField(
+                value = settings.reconnectSecs,
+                label = stringResource(R.string.aether_reconnect_label),
+                onValueChange = onSetReconnectSecs
+            )
+        }
+        if (settings.protocol == AetherProtocol.MASQUE ||
+            settings.protocol == AetherProtocol.MIM
+        ) {
+            AetherNumberField(
+                value = settings.startupSecs,
+                label = stringResource(R.string.aether_startup_label),
+                onValueChange = onSetStartupSecs
+            )
+        }
+        Text(
+            text = stringResource(R.string.aether_timers_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        // --- Log level ---
+        Text(
+            text = stringResource(R.string.aether_log_level_label),
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            AetherLogLevel.entries.forEach { level ->
+                UnbarFilterChip(
+                    selected = settings.logLevel == level,
+                    onClick = { onSetLogLevel(level) },
+                    label = { Text(stringResource(aetherLogLevelLabelRes(level))) }
+                )
+            }
+        }
+
+        // --- Back to the bundled defaults ---
+        OutlinedButton(onClick = onResetDefaults) {
+            Text(stringResource(R.string.aether_reset_defaults))
+        }
+    }
+}
+
+// A text field in the Aether card. It saves 5s after the user stops
+// typing — the same rule as the other text fields in this screen (no
+// Save button). The stored value is adopted back into the field when
+// it changes elsewhere (a reset to the defaults), but never while the
+// user is typing in it.
+@Composable
+private fun AetherTextField(
+    value: String,
+    label: String,
+    hint: String,
+    normalize: (String) -> String = { it },
+    onValueChange: (String) -> Unit
+) {
+    var text by remember { mutableStateOf(value) }
+    var focused by remember { mutableStateOf(false) }
+
+    LaunchedEffect(value) {
+        if (!focused && value != text) text = value
+    }
+    LaunchedEffect(text, value) {
+        delay(5000)
+        // The normalized text is what is stored, so it is what is
+        // compared — otherwise a value the repository rewrites (a
+        // trimmed peer, a "16-8" range) would be "saved" again every
+        // five seconds, forever.
+        val normalized = normalize(text)
+        if (normalized != value) onValueChange(normalized)
+    }
+
+    OutlinedTextField(
+        value = text,
+        onValueChange = { text = it },
+        label = { Text(label) },
+        supportingText = { Text(hint) },
+        singleLine = true,
+        modifier = Modifier
+            .fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused }
+    )
+}
+
+// A number field in the Aether card (a timer, in seconds). 0 means
+// "Aether's own default", so 0 is a real value and not "empty".
+@Composable
+private fun AetherNumberField(
+    value: Int,
+    label: String,
+    onValueChange: (Int) -> Unit
+) {
+    var text by remember { mutableStateOf(value.toString()) }
+    var focused by remember { mutableStateOf(false) }
+
+    LaunchedEffect(value) {
+        if (!focused && value.toString() != text) text = value.toString()
+    }
+    LaunchedEffect(text, value) {
+        delay(5000)
+        val number = text.trim().toIntOrNull()
+        if (number != null && number >= 0 && number != value) onValueChange(number)
+    }
+
+    OutlinedTextField(
+        value = text,
+        onValueChange = { text = it.filter { ch -> ch.isDigit() } },
+        label = { Text(label) },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        singleLine = true,
+        modifier = Modifier
+            .fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused }
+    )
+}
+
+// The labels of the Aether profile. They live next to the card so
+// the mapping from a stored value to the Aether wire value is in one
+// place.
+private fun aetherProtocolLabelRes(protocol: AetherProtocol): Int = when (protocol) {
+    AetherProtocol.MASQUE -> R.string.aether_protocol_masque
+    AetherProtocol.WIREGUARD -> R.string.aether_protocol_wireguard
+    AetherProtocol.GOOL -> R.string.aether_protocol_gool
+    AetherProtocol.MIM -> R.string.aether_protocol_mim
+}
+
+private fun aetherTransportValueRes(transport: AetherTransport): Int = when (transport) {
+    AetherTransport.H3 -> R.string.aether_transport_h3
+    AetherTransport.H2 -> R.string.aether_transport_h2
+}
+
+// The transport only exists for the MASQUE family; the summary line
+// shows a dash for the other protocols.
+private fun aetherTransportLabelRes(
+    protocol: AetherProtocol,
+    transport: AetherTransport
+): Int = if (protocol == AetherProtocol.MASQUE || protocol == AetherProtocol.MIM) {
+    aetherTransportValueRes(transport)
+} else {
+    R.string.aether_transport_not_applicable
+}
+
+private fun aetherScanLabelRes(mode: AetherScanMode): Int = when (mode) {
+    AetherScanMode.TURBO -> R.string.aether_scan_turbo
+    AetherScanMode.BALANCED -> R.string.aether_scan_balanced
+    AetherScanMode.THOROUGH -> R.string.aether_scan_thorough
+    AetherScanMode.VERIFIED -> R.string.aether_scan_verified
+    AetherScanMode.IRONCLAD -> R.string.aether_scan_ironclad
+}
+
+private fun aetherNoiseLabelRes(noise: AetherNoise): Int = when (noise) {
+    AetherNoise.OFF -> R.string.aether_noise_off
+    AetherNoise.LIGHT -> R.string.aether_noise_light
+    AetherNoise.BALANCED -> R.string.aether_noise_balanced
+    AetherNoise.AGGRESSIVE -> R.string.aether_noise_aggressive
+}
+
+private fun aetherIpLabelRes(version: AetherIpVersion): Int = when (version) {
+    AetherIpVersion.V4 -> R.string.aether_ip_v4
+    AetherIpVersion.V6 -> R.string.aether_ip_v6
+    AetherIpVersion.DUAL -> R.string.aether_ip_dual
+}
+
+private fun aetherLogLevelLabelRes(level: AetherLogLevel): Int = when (level) {
+    AetherLogLevel.ERROR -> R.string.aether_log_level_error
+    AetherLogLevel.WARN -> R.string.aether_log_level_warn
+    AetherLogLevel.INFO -> R.string.aether_log_level_info
+    AetherLogLevel.DEBUG -> R.string.aether_log_level_debug
+    AetherLogLevel.TRACE -> R.string.aether_log_level_trace
+}
+
 @Composable
 private fun ResolversSection(
     discoveryMode: DiscoveryMode,
@@ -520,7 +1048,10 @@ private fun ResolversSection(
     onPauseScan: () -> Unit,
     onResumeScan: () -> Unit,
     scanUdpTcp: Boolean = false,
-    onSetScanUdpTcp: (Boolean) -> Unit = {}
+    onSetScanUdpTcp: (Boolean) -> Unit = {},
+    // True when the Aether backend is selected: it carries the DNS
+    // inside the WARP tunnel, so the resolver scan is not used.
+    aetherBackend: Boolean = false
 ) {
     // Custom resolvers field: the text the user types. Normalized
     // (comma-separated, :53 added, stray symbols stripped) and saved
@@ -700,6 +1231,7 @@ private fun ResolversSection(
             onResumeScan = onResumeScan,
             scanUdpTcp = scanUdpTcp,
             onSetScanUdpTcp = onSetScanUdpTcp,
+            aetherBackend = aetherBackend,
             // (1.0.3): the list the core will expand (Custom /
             // Import only), for the CheckResolverList summary.
             resolverListCsv = when (discoveryMode) {
@@ -955,7 +1487,10 @@ private fun ResolversHealthSection(
     onResumeScan: () -> Unit,
     scanUdpTcp: Boolean = false,
     onSetScanUdpTcp: (Boolean) -> Unit = {},
-    resolverListCsv: String = ""
+    resolverListCsv: String = "",
+    // True when the Aether backend is selected: the Scan button is
+    // disabled and the card says why.
+    aetherBackend: Boolean = false
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -1026,7 +1561,9 @@ private fun ResolversHealthSection(
                 isTesting = true
                 onTestResolvers()
             },
-            enabled = !testing
+            // The Aether backend carries the DNS inside the WARP
+            // tunnel — there is no resolver list to scan.
+            enabled = !testing && !aetherBackend
         ) {
             Text(stringResource(R.string.test_resolvers))
         }
@@ -1050,6 +1587,17 @@ private fun ResolversHealthSection(
                 }
             }
         }
+    }
+
+    // The Aether backend carries the DNS inside the WARP tunnel, so
+    // Unbar's resolver scan has nothing to scan. Say that instead of
+    // leaving a dead button behind.
+    if (aetherBackend) {
+        Text(
+            text = stringResource(R.string.aether_dns_not_used),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 
     // B1 scan stepper (replaces the old spinner + "testing"

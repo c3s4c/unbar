@@ -70,6 +70,10 @@ class UnbarApplication : MultiDexApplication() {
             }
             // (1.0.3): stored DNS answer size 768/1024/1232 -> 752/992/Auto.
             runCatching { container.settingsRepository.migrateMaxAnswer() }
+            // Seed the bundled default Aether profile for the keys the
+            // user has never touched. Only missing keys are written, so
+            // this never overwrites a setting the user changed.
+            runCatching { container.settingsRepository.seedAetherDefaults() }
         }
         // (1.0.15, L4/B3/C2): no WorkManager health worker is scheduled
         // on cold start anymore. The periodic worker reconnected

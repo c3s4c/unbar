@@ -6,6 +6,7 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.Build
 import com.breakthebarriers.unbar.ForegroundTracker
+import com.breakthebarriers.unbar.R
 import com.breakthebarriers.unbar.data.datastore.ResolverHealthStore
 import com.breakthebarriers.unbar.data.datastore.RememberedResolver
 import com.breakthebarriers.unbar.data.datastore.SettingsRepository
@@ -227,9 +228,17 @@ fun requestDisconnect() {
 }
 
 // Aether is not tied to a Unbar server row; the status card and the
-// history row still need a readable label when none is selected.
+// history row still need a readable label when none is selected. The
+// label comes from the same strings the Settings screen uses, so it
+// follows the app's language instead of being an English literal.
 private fun defaultBackendName(backend: VpnBackend): String =
-    if (backend == VpnBackend.AETHER) "Aether (WARP)" else "Unbar DNS"
+    context.getString(
+        if (backend == VpnBackend.AETHER) {
+            R.string.backend_aether
+        } else {
+            R.string.backend_unbar_dns
+        }
+    )
 
 fun markConnecting(mode: ConnectionMode, server: ServerEntity?, backend: VpnBackend) {
     activeBackend = backend
@@ -556,7 +565,21 @@ fun isDiscoveryEnabled(settings: AppSettings): Boolean =
 // for the stage-2 Soar vetting.)
 fun testResolvers() {
     if (_testScanRunning.value) return
-    launchFullScan(manual = true)
+    // The Aether backend resolves DNS inside the WARP tunnel and has
+    // no resolvers of its own, so Unbar's resolver scan has nothing
+    // to scan. The STORED backend decides (not the running one):
+    // the backend choice applies on the next connect.
+    scope.launch {
+        val settings = settingsRepo.current()
+        if (settings.vpnBackend == VpnBackend.AETHER) {
+            logStore.info(
+                "TunnelManager",
+                "Resolver scan skipped: the Aether backend carries DNS inside the WARP tunnel"
+            )
+            return@launch
+        }
+        launchFullScan(manual = true)
+    }
 }
 
 // (1.0.53): run a full resolver scan. A manual scan (the Scan
@@ -673,6 +696,10 @@ private fun maybeBackgroundRescan() {
     scope.launch {
         runCatching {
             val settings = settingsRepo.current()
+            // The Aether backend carries the DNS inside the WARP
+            // tunnel: there is no resolver pool to refresh, and the
+            // Go core that would scan it is not running.
+            if (settings.vpnBackend == VpnBackend.AETHER) return@runCatching
             if (settings.discoveryMode != DiscoveryMode.BUILTIN) return@runCatching
             val fresh = healthStore.load()
             val lastTest = healthStore.lastTestMs()

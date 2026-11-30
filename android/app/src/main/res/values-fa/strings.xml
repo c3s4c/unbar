@@ -13,6 +13,10 @@
     <string name="status_not_protected">شما محافظت نمی‌شوید!</string>
     <string name="status_protected">شما محافظت می‌شوید.</string>
     <string name="status_connecting">در حال برقراری تونل DNS…</string>
+    <!-- در لحظهٔ شروع نوتیفیکیشن هنوز بک‌اند معلوم نیست؛ سرویس به‌محض
+         خواندن تنظیمات، متن را با متن همان بک‌اند جایگزین می‌کند. -->
+    <string name="status_connecting_generic">در حال برقراری تونل…</string>
+    <string name="status_connecting_aether">در حال برقراری تونل WARP…</string>
     <string name="status_disconnecting">در حال قطع اتصال…</string>
     <string name="status_error">اتصال ناموفق بود</string>
     <string name="no_server_configured">هیچ سروری پیکربندی نشده است. ابتدا سرور خود را اضافه کنید.</string>
@@ -64,6 +68,82 @@
     <string name="backend_aether">Aether (WARP)</string>
     <string name="backend_explanation">بک‌اند ترافیک شما را منتقل می‌کند. تغییر از اتصال بعدی اعمال می‌شود.</string>
     <string name="backend_aether_unavailable">Aether روی این دستگاه در دسترس نیست (کتابخانه‌ی نیتیو موجود نیست، یا به اندرویدی جدیدتر از این دستگاه نیاز دارد).</string>
+
+    <!-- تنظیمات بک‌اند Aether (Cloudflare WARP). این کارت بلافاصله
+         بعد از کارت «اتصال» می‌آید و هر تنظیمی فقط وقتی بک‌اند Aether
+         انتخاب شده باشد استفاده می‌شود. -->
+    <string name="section_aether">Aether (Cloudflare WARP)</string>
+    <string name="aether_applies_on_reconnect">این تنظیمات مربوط به بک‌اند Aether است و از اتصال بعدی اعمال می‌شود.</string>
+    <string name="aether_first_connect_note">اولین اتصال، هویت Cloudflare WARP شما را ثبت می‌کند و ممکن است تا ۳ دقیقه طول بکشد.</string>
+    <string name="aether_dns_not_used">بک‌اند Aether، DNS را داخل تونل حمل می‌کند؛ بنابراین اسکن ریزالور اونبار استفاده نمی‌شود.</string>
+    <string name="aether_reset_defaults">بازنشانی به پیشفرض</string>
+    <string name="aether_summary">%1$s · %2$s · %3$s · %4$s</string>
+
+    <string name="aether_protocol_label">پروتکل</string>
+    <string name="aether_protocol_masque">MASQUE</string>
+    <string name="aether_protocol_wireguard">WireGuard</string>
+    <string name="aether_protocol_gool">GOOL</string>
+    <string name="aether_protocol_mim">MASQUE-in-MASQUE</string>
+    <string name="aether_protocol_note">روش رسیدن تونل به Cloudflare. MASQUE پیش‌فرض است؛ WireGuard روش قدیمی‌تر و ساده‌تر است.</string>
+
+    <string name="aether_transport_label">ترنسپورت MASQUE</string>
+    <string name="aether_transport_h3">HTTP/3 (QUIC)</string>
+    <string name="aether_transport_h2">HTTP/2 (TCP)</string>
+    <string name="aether_transport_not_applicable">—</string>
+    <string name="aether_transport_note">HTTP/3 روی UDP/443 اجرا می‌شود. اگر شبکه‌تان آن را بسته، از HTTP/2 استفاده کنید؛ روی TCP اجرا می‌شود و تقریباً همه‌جا کار می‌کند.</string>
+
+    <string name="aether_scan_label">اسکن نقطهٔ اتصال</string>
+    <string name="aether_scan_turbo">توربو</string>
+    <string name="aether_scan_balanced">متعادل</string>
+    <string name="aether_scan_thorough">کامل</string>
+    <string name="aether_scan_verified">تأییدشده</string>
+    <string name="aether_scan_ironclad">محکم</string>
+    <string name="aether_scan_note">شدت جست‌وجوی Aether برای یک لبهٔ کارآمد Cloudflare. توربو سریع‌ترین و «محکم» کامل‌ترین است.</string>
+
+    <string name="aether_noise_label">پروفایل نویز</string>
+    <string name="aether_noise_off">خاموش</string>
+    <string name="aether_noise_light">سبک</string>
+    <string name="aether_noise_balanced">متعادل</string>
+    <string name="aether_noise_aggressive">تهاجمی</string>
+    <string name="aether_noise_note">بسته‌های بی‌ربطی که Aether داخل تونل می‌ریزد تا کمتر شبیه تونل دیده شود.</string>
+
+    <string name="aether_ip_label">نسخهٔ IP</string>
+    <string name="aether_ip_v4">IPv4</string>
+    <string name="aether_ip_v6">IPv6</string>
+    <string name="aether_ip_dual">دوگانه</string>
+
+    <string name="aether_peer_label">نقطهٔ اتصال ثابت</string>
+    <string name="aether_peer_hint">یک لبهٔ Cloudflare به شکل host:port. خالی بگذارید تا Aether خودش پیدا کند.</string>
+    <string name="aether_wg_peer_label">نقطهٔ اتصال ثابت WireGuard</string>
+    <string name="aether_gool_peer_label">نقطهٔ اتصال داخلی GOOL ثابت</string>
+    <string name="aether_mim_outer_peer_label">نقطهٔ اتصال بیرونی ثابت (MASQUE-in-MASQUE)</string>
+    <string name="aether_mim_inner_peer_label">نقطهٔ اتصال داخلی ثابت (MASQUE-in-MASQUE)</string>
+    <string name="aether_mim_peer_hint">یک لبهٔ Cloudflare به شکل host:port. دو-hop باید آدرس‌های متفاوت داشته باشند؛ خالی بگذارید تا Aether هر دو را پیدا کند.</string>
+
+    <string name="aether_fragment_label">قطعه‌قطعه‌سازی HTTP/2</string>
+    <string name="aether_fragment_size_label">اندازهٔ قطعه (بایت، یا min-max)</string>
+    <string name="aether_fragment_delay_label">تأخیر قطعه (میلی‌ثانیه، یا min-max)</string>
+    <string name="aether_fragment_size_hint">بایت، یا یک بازهٔ min-max. خالی = پیش‌فرض خود Aether.</string>
+    <string name="aether_fragment_delay_hint">میلی‌ثانیه، یا یک بازهٔ min-max. خالی = پیش‌فرض خود Aether.</string>
+    <string name="aether_fragment_note">استریم HTTP/2 را به تکه‌های کوچک با تأخیر بین آن‌ها تقسیم می‌کند. خالی یعنی پیش‌فرض خود Aether (۸–۱۶ بایت، ۲–۱۰ میلی‌ثانیه).</string>
+
+    <string name="aether_quick_reconnect_label">اتصال سریع مجدد</string>
+    <string name="aether_quick_reconnect_note">به‌جای اسکن دوباره، همان دروازهٔ سالم قبلی را دوباره استفاده می‌کند.</string>
+    <string name="aether_data_check_label">بررسی داده</string>
+    <string name="aether_data_check_note">پیش از سرویس‌دادن، بررسی می‌کند که واقعاً داده از تونل عبور می‌کند.</string>
+
+    <string name="aether_keepalive_label">Keepalive (ثانیه)</string>
+    <string name="aether_validate_label">مهلت اعتبارسنجی (ثانیه)</string>
+    <string name="aether_startup_label">مهلت راه‌اندازی (ثانیه)</string>
+    <string name="aether_reconnect_label">تأخیر اتصال مجدد (ثانیه)</string>
+    <string name="aether_timers_note">عدد ۰ یعنی پیش‌فرض خود Aether.</string>
+
+    <string name="aether_log_level_label">سطح لاگ</string>
+    <string name="aether_log_level_error">خطا</string>
+    <string name="aether_log_level_warn">هشدار</string>
+    <string name="aether_log_level_info">اطلاعات</string>
+    <string name="aether_log_level_debug">دیباگ</string>
+    <string name="aether_log_level_trace">تریس</string>
     <!-- (1.0.52): short labels for the status-card mode switcher — the
          full "حالت VPN" / "حالت SOCKS" strings do not fit the badge slot. -->
     <string name="mode_short_vpn">VPN</string>

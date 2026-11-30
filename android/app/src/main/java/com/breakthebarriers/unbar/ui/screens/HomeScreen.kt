@@ -72,6 +72,7 @@ import com.breakthebarriers.unbar.model.AppSettings
 import com.breakthebarriers.unbar.model.ConnectionMode
 import com.breakthebarriers.unbar.model.TunnelStatus
 import com.breakthebarriers.unbar.model.TunnelUiSnapshot
+import com.breakthebarriers.unbar.model.VpnBackend
 import com.breakthebarriers.unbar.ui.components.TutorialAccordion
 import com.breakthebarriers.unbar.ui.components.TutorialGroup
 import com.breakthebarriers.unbar.ui.components.TutorialTopic
@@ -105,6 +106,17 @@ fun HomeScreen(
     val activeServer = remember(servers, settings.activeServerId) {
         servers.firstOrNull { it.id == settings.activeServerId } ?: servers.firstOrNull()
     }
+    // The "connecting" text follows the backend: the DNS tunnel says
+    // "DNS", the Aether/WARP client says "WARP". It is resolved here
+    // (outside the AnimatedContent) so a backend change is picked up
+    // even while the status itself does not change.
+    val connectingText = stringResource(
+        if (snapshot.backend == VpnBackend.AETHER) {
+            R.string.status_connecting_aether
+        } else {
+            R.string.status_connecting
+        }
+    )
 
 val isConnected = snapshot.status == TunnelStatus.CONNECTED
 val isBusy = snapshot.status == TunnelStatus.CONNECTING || snapshot.status == TunnelStatus.DISCONNECTING
@@ -248,7 +260,7 @@ Column(
                             Text(
                                 text = when (status) {
                                     TunnelStatus.CONNECTED -> stringResource(R.string.status_protected)
-                                    TunnelStatus.CONNECTING -> stringResource(R.string.status_connecting)
+                                    TunnelStatus.CONNECTING -> connectingText
                                     TunnelStatus.DISCONNECTING -> stringResource(R.string.status_disconnecting)
                                     TunnelStatus.ERROR -> stringResource(R.string.status_error)
                                     TunnelStatus.DISCONNECTED -> stringResource(R.string.status_not_protected)
@@ -420,7 +432,7 @@ Column(
                         Spacer(modifier = Modifier.width(10.dp))
                         Text(
                             text = if (snapshot.status == TunnelStatus.CONNECTING) {
-                                stringResource(R.string.status_connecting)
+                                connectingText
                             } else {
                                 stringResource(R.string.status_disconnecting)
                             },

@@ -20,6 +20,12 @@ import com.breakthebarriers.unbar.data.subscription.SubscriptionFetchResult
 import com.breakthebarriers.unbar.data.subscription.SubscriptionFetcher
 import com.breakthebarriers.unbar.data.subscription.SubscriptionStatus
 import com.breakthebarriers.unbar.data.tunnel.ResolverScanStatus
+import com.breakthebarriers.unbar.model.AetherIpVersion
+import com.breakthebarriers.unbar.model.AetherLogLevel
+import com.breakthebarriers.unbar.model.AetherNoise
+import com.breakthebarriers.unbar.model.AetherProtocol
+import com.breakthebarriers.unbar.model.AetherScanMode
+import com.breakthebarriers.unbar.model.AetherTransport
 import com.breakthebarriers.unbar.model.AppLanguage
 import com.breakthebarriers.unbar.model.AppSettings
 import com.breakthebarriers.unbar.model.AppThemeMode
@@ -305,8 +311,13 @@ fun disconnect() {
 
 // (1.0.3): live per-path stats for Settings > Path diagnostics.
 // A Go Stats() call — the panel calls it off the main thread.
-fun currentPathStats(): List<com.breakthebarriers.unbar.data.tunnel.CoreTunnelBridge.SoarPathStat> =
-    tunnelManager.bridge.pathStats()
+// The paths belong to the Go DNS core; the Aether backend has none
+// (it resolves DNS inside the WARP tunnel), so the panel stays empty
+// there instead of calling a core that is not running.
+fun currentPathStats(): List<com.breakthebarriers.unbar.data.tunnel.CoreTunnelBridge.SoarPathStat> {
+    if (settings.value.vpnBackend == VpnBackend.AETHER) return emptyList()
+    return tunnelManager.bridge.pathStats()
+}
 
 fun testResolvers() {
     tunnelManager.testResolvers()
@@ -705,6 +716,99 @@ fun setConnectionMode(mode: ConnectionMode) {
 // backend changed (see UnbarVpnService.startTunnel).
 fun setVpnBackend(backend: VpnBackend) {
     viewModelScope.launch { settingsRepo.setVpnBackend(backend) }
+}
+
+// --- Aether backend settings --------------------------------------------
+//
+// Each setter writes one setting and nothing else. Like the backend
+// choice itself, the values are stored immediately but only take
+// effect on the NEXT connect: the running tunnel is never reconfigured
+// under the user's feet.
+
+fun setAetherProtocol(protocol: AetherProtocol) {
+    viewModelScope.launch { settingsRepo.setAetherProtocol(protocol) }
+}
+
+fun setAetherTransport(transport: AetherTransport) {
+    viewModelScope.launch { settingsRepo.setAetherTransport(transport) }
+}
+
+fun setAetherScanMode(mode: AetherScanMode) {
+    viewModelScope.launch { settingsRepo.setAetherScanMode(mode) }
+}
+
+fun setAetherNoise(noise: AetherNoise) {
+    viewModelScope.launch { settingsRepo.setAetherNoise(noise) }
+}
+
+fun setAetherIpVersion(version: AetherIpVersion) {
+    viewModelScope.launch { settingsRepo.setAetherIpVersion(version) }
+}
+
+fun setAetherQuickReconnect(enabled: Boolean) {
+    viewModelScope.launch { settingsRepo.setAetherQuickReconnect(enabled) }
+}
+
+fun setAetherDataCheck(enabled: Boolean) {
+    viewModelScope.launch { settingsRepo.setAetherDataCheck(enabled) }
+}
+
+fun setAetherFragment(enabled: Boolean) {
+    viewModelScope.launch { settingsRepo.setAetherFragment(enabled) }
+}
+
+fun setAetherFragmentSize(value: String) {
+    viewModelScope.launch { settingsRepo.setAetherFragmentSize(value) }
+}
+
+fun setAetherFragmentDelay(value: String) {
+    viewModelScope.launch { settingsRepo.setAetherFragmentDelay(value) }
+}
+
+fun setAetherPeer(value: String) {
+    viewModelScope.launch { settingsRepo.setAetherPeer(value) }
+}
+
+fun setAetherWgPeer(value: String) {
+    viewModelScope.launch { settingsRepo.setAetherWgPeer(value) }
+}
+
+fun setAetherGoolPeer(value: String) {
+    viewModelScope.launch { settingsRepo.setAetherGoolPeer(value) }
+}
+
+fun setAetherMimOuterPeer(value: String) {
+    viewModelScope.launch { settingsRepo.setAetherMimOuterPeer(value) }
+}
+
+fun setAetherMimInnerPeer(value: String) {
+    viewModelScope.launch { settingsRepo.setAetherMimInnerPeer(value) }
+}
+
+fun setAetherKeepaliveSecs(value: Int) {
+    viewModelScope.launch { settingsRepo.setAetherKeepaliveSecs(value) }
+}
+
+fun setAetherValidateSecs(value: Int) {
+    viewModelScope.launch { settingsRepo.setAetherValidateSecs(value) }
+}
+
+fun setAetherStartupSecs(value: Int) {
+    viewModelScope.launch { settingsRepo.setAetherStartupSecs(value) }
+}
+
+fun setAetherReconnectSecs(value: Int) {
+    viewModelScope.launch { settingsRepo.setAetherReconnectSecs(value) }
+}
+
+fun setAetherLogLevel(level: AetherLogLevel) {
+    viewModelScope.launch { settingsRepo.setAetherLogLevel(level) }
+}
+
+// Clears every Aether setting and re-seeds it from the bundled
+// default profile.
+fun resetAetherSettings() {
+    viewModelScope.launch { settingsRepo.resetAetherSettings() }
 }
 
 // (1.0.52): mode switch from the status-card segmented control.

@@ -1,0 +1,23 @@
+{
+  "_comment": "The app's default Aether (Cloudflare WARP) profile. This is a SETTINGS SET, not an Aether identity file: aether.toml is written by Aether itself under <filesDir>/aether/ and is never touched by Unbar. The values are the ones Aether itself falls back to, so a fresh install behaves exactly like the upstream default run. The keys match the DataStore keys in SettingsRepository.Keys; a value the user changed in Settings is never overwritten by this file.",
+  "aether_protocol": "MASQUE",
+  "aether_transport": "H3",
+  "aether_scan_mode": "BALANCED",
+  "aether_noize": "BALANCED",
+  "aether_ip_version": "V4",
+  "aether_quick_reconnect": true,
+  "aether_data_check": true,
+  "aether_fragment": false,
+  "aether_fragment_size": "",
+  "aether_fragment_delay": "",
+  "aether_peer": "",
+  "aether_wg_peer": "",
+  "aether_gool_peer": "",
+  "aether_mim_outer_peer": "",
+  "aether_mim_inner_peer": "",
+  "aether_keepalive_secs": 0,
+  "aether_validate_secs": 0,
+  "aether_startup_secs": 0,
+  "aether_reconnect_secs": 0,
+  "aether_log_level": "INFO"
+}

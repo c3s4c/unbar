@@ -3,6 +3,13 @@ package com.breakthebarriers.unbar.tunnel
 import android.content.Context
 import android.util.Log
 import com.breakthebarriers.unbar.data.tunnel.CoreTunnelBridge
+import com.breakthebarriers.unbar.model.AetherIpVersion
+import com.breakthebarriers.unbar.model.AetherLogLevel
+import com.breakthebarriers.unbar.model.AetherNoise
+import com.breakthebarriers.unbar.model.AetherProtocol
+import com.breakthebarriers.unbar.model.AetherScanMode
+import com.breakthebarriers.unbar.model.AetherSettings
+import com.breakthebarriers.unbar.model.AetherTransport
 import com.breakthebarriers.unbar.model.LogLevel
 import com.breakthebarriers.unbar.model.TunnelStats
 import kotlinx.coroutines.Dispatchers
@@ -103,6 +110,11 @@ object AetherBackend {
      * early by Aether but its greeting is held until the tunnel is
      * ready, so a completed greeting is a real readiness signal.
      *
+     * The arguments are built from [settings] — the user's own Aether
+     * profile — by [buildAetherArgs]. Nothing is passed through the
+     * environment: Aether's FFI takes an argv only, and an OS env var
+     * would survive into the next run.
+     *
      * On any failure the job is cancelled before the Result is
      * returned; a cancellation is rethrown so the service's existing
      * "cancelled job owns no teardown" logic still applies.
@@ -110,6 +122,7 @@ object AetherBackend {
     suspend fun start(
         context: Context,
         port: Int,
+        settings: AetherSettings,
         logLevel: String = "info"
     ): Result<Unit> = withContext(Dispatchers.IO) {
         if (!ensureLoaded()) {
@@ -141,28 +154,15 @@ object AetherBackend {
             }
             val configPath = File(configDir, "aether.toml").absolutePath
 
+            val argumentList = buildAetherArgs(
+                settings = settings,
+                port = port,
+                configPath = configPath,
+                logLevel = logLevel
+            )
+            logSink?.invoke(LogLevel.INFO, "Aether arguments: ${argumentList.joinToString(" ")}")
             val arguments = JSONArray().apply {
-                put("--masque")
-                // HTTP/3 (QUIC), named explicitly: without it Aether
-                // asks which MASQUE transport to use. The question is
-                // skipped when stdin is not a terminal (which is the
-                // case on Android), but naming it keeps the run
-                // deterministic and free of prompts.
-                //
-                // A network that blocks UDP/443 needs the other
-                // transport: replace "--h3" with "--h2" here (HTTP/2
-                // over TCP). See AETHER_INTEGRATION.md, "Limitations".
-                put("--h3")
-                put("--scan")
-                put("balanced")
-                put("-4")
-                put("--bind")
-                put("$LOOPBACK:$port")
-                put("--config")
-                put(configPath)
-                put("--quick-reconnect")
-                put("--log-level")
-                put(logLevel)
+                argumentList.forEach { put(it) }
             }
 
             val reply = parseReply(
@@ -388,6 +388,207 @@ object AetherBackend {
         }
         return libraryLoaded
     }
+}
+
+/**
+ * The log level Aether runs with.
+ *
+ * The user picks a level in Settings; the app's own "Diagnostic logs"
+ * switch is a floor on top of it — with diagnostics on, Aether never
+ * runs quieter than DEBUG, so its progress is visible in the app's
+ * Logs screen. With diagnostics off the user's own level is used as
+ * it is.
+ */
+internal fun effectiveAetherLogLevel(
+    settings: AetherSettings,
+    diagnosticLogsEnabled: Boolean
+): String {
+    val user = when (settings.logLevel) {
+        AetherLogLevel.ERROR -> "error"
+        AetherLogLevel.WARN -> "warn"
+        AetherLogLevel.INFO -> "info"
+        AetherLogLevel.DEBUG -> "debug"
+        AetherLogLevel.TRACE -> "trace"
+    }
+    if (!diagnosticLogsEnabled) return user
+    val order = listOf("error", "warn", "info", "debug", "trace")
+    val userIndex = order.indexOf(user)
+    val floorIndex = order.indexOf("debug")
+    return if (userIndex < floorIndex) order[floorIndex] else user
+}
+
+/**
+ * Builds the argv for `aether_core_start` from the user's Aether
+ * profile.
+ *
+ * Every flag here exists in the upstream CLI (aether/src/cli.rs at the
+ * pinned revision) and every value is one the upstream code accepts.
+ * The rules that the flags themselves imply:
+ *
+ *  * the MASQUE transport (--h2 / --h3) means something for the
+ *    MASQUE family only — MASQUE and MASQUE-in-MASQUE — so it is
+ *    passed for those two;
+ *  * HTTP/2 fragmentation (--fragment*) is an HTTP/2-over-TCP
+ *    feature, so it is passed for the MASQUE family over HTTP/2 only;
+ *  * --keepalive is a WireGuard setting, --startup-secs a MASQUE one;
+ *  * --gool-peer implies the GOOL protocol, so the generic --peer is
+ *    not passed at the same time — the profile never carries two
+ *    contradictory peers;
+ *  * an empty or zero value means "Aether's own default", so the flag
+ *    is not passed at all.
+ *
+ * Everything is passed as an argument, never as an environment
+ * variable: Aether's FFI takes an argv only, and an OS env var would
+ * survive into the next run (settings::fresh() clears the in-process
+ * map, not the process environment).
+ */
+internal fun buildAetherArgs(
+    settings: AetherSettings,
+    port: Int,
+    configPath: String,
+    logLevel: String
+): List<String> {
+    val args = mutableListOf<String>()
+
+    // The protocol.
+    when (settings.protocol) {
+        AetherProtocol.MASQUE -> args += "--masque"
+        AetherProtocol.WIREGUARD -> args += "--wg"
+        AetherProtocol.GOOL -> args += "--gool"
+        AetherProtocol.MIM -> args += "--mim"
+    }
+
+    // The MASQUE transport: HTTP/3 (QUIC) or HTTP/2 (TCP). Named
+    // explicitly so Aether never has to ask — it cannot ask on
+    // Android anyway (stdin is not a terminal there).
+    //
+    // It applies to the MASQUE family: plain MASQUE and
+    // MASQUE-in-MASQUE, where both hops run on the same carrier.
+    if (settings.protocol == AetherProtocol.MASQUE ||
+        settings.protocol == AetherProtocol.MIM
+    ) {
+        args += if (settings.transport == AetherTransport.H3) "--h3" else "--h2"
+    }
+
+    // How hard Aether hunts for a working Cloudflare edge.
+    args += "--scan"
+    args += when (settings.scanMode) {
+        AetherScanMode.TURBO -> "turbo"
+        AetherScanMode.BALANCED -> "balanced"
+        AetherScanMode.THOROUGH -> "thorough"
+        AetherScanMode.VERIFIED -> "verified"
+        AetherScanMode.IRONCLAD -> "ironclad"
+    }
+
+    // The camouflage / junk-packet profile.
+    args += "--noize"
+    args += when (settings.noise) {
+        AetherNoise.OFF -> "off"
+        AetherNoise.LIGHT -> "light"
+        AetherNoise.BALANCED -> "balanced"
+        AetherNoise.AGGRESSIVE -> "aggressive"
+    }
+
+    // The IP version of the tunnel.
+    args += when (settings.ipVersion) {
+        AetherIpVersion.V4 -> "-4"
+        AetherIpVersion.V6 -> "-6"
+        AetherIpVersion.DUAL -> "--dual"
+    }
+
+    // Data-plane validation before the tunnel is served.
+    if (!settings.dataCheck) args += "--no-data-check"
+
+    // Reuse the last working gateway instead of scanning again.
+    args += if (settings.quickReconnect) "--quick-reconnect" else "--no-quick-reconnect"
+
+    // HTTP/2 fragmentation — the MASQUE family over HTTP/2 only.
+    if (settings.fragment &&
+        (settings.protocol == AetherProtocol.MASQUE ||
+            settings.protocol == AetherProtocol.MIM) &&
+        settings.transport == AetherTransport.H2
+    ) {
+        args += "--fragment"
+        if (settings.fragmentSize.isNotBlank()) {
+            args += "--fragment-size"
+            args += settings.fragmentSize
+        }
+        if (settings.fragmentDelay.isNotBlank()) {
+            args += "--fragment-delay"
+            args += settings.fragmentDelay
+        }
+    }
+
+    // A pinned Cloudflare edge. Only one source, never two: each
+    // protocol has its own flag, and the generic --peer is used only
+    // where the upstream CLI honours it (plain MASQUE).
+    when (settings.protocol) {
+        AetherProtocol.WIREGUARD -> {
+            if (settings.wgPeer.isNotBlank()) {
+                args += "--wg-peer"
+                args += settings.wgPeer
+            }
+        }
+        AetherProtocol.GOOL -> {
+            if (settings.goolPeer.isNotBlank()) {
+                args += "--gool-peer"
+                args += settings.goolPeer
+            }
+        }
+        AetherProtocol.MIM -> {
+            // MASQUE-in-MASQUE has two hops: the outer one the
+            // network sees and the inner one reached through it.
+            if (settings.mimOuterPeer.isNotBlank()) {
+                args += "--mim-outer"
+                args += settings.mimOuterPeer
+            }
+            if (settings.mimInnerPeer.isNotBlank()) {
+                args += "--mim-inner"
+                args += settings.mimInnerPeer
+            }
+        }
+        else -> {
+            if (settings.peer.isNotBlank()) {
+                args += "--peer"
+                args += settings.peer
+            }
+        }
+    }
+
+    // Timers. 0 means "Aether's own default", so the flag is skipped.
+    if (settings.keepaliveSecs > 0 && settings.protocol == AetherProtocol.WIREGUARD) {
+        args += "--keepalive"
+        args += settings.keepaliveSecs.toString()
+    }
+    if (settings.validateSecs > 0) {
+        args += "--validate-secs"
+        args += settings.validateSecs.toString()
+    }
+    if (settings.startupSecs > 0 &&
+        (settings.protocol == AetherProtocol.MASQUE ||
+            settings.protocol == AetherProtocol.MIM)
+    ) {
+        args += "--startup-secs"
+        args += settings.startupSecs.toString()
+    }
+    if (settings.reconnectSecs > 0) {
+        args += "--reconnect-secs"
+        args += settings.reconnectSecs.toString()
+    }
+
+    // Where the SOCKS5 listener goes, and where Aether keeps its own
+    // identity file (aether.toml). Unbar creates the directory and
+    // names the file; Aether writes and owns the file itself.
+    args += "--bind"
+    args += "127.0.0.1:$port"
+    args += "--config"
+    args += configPath
+
+    // The log level.
+    args += "--log-level"
+    args += logLevel
+
+    return args
 }
 
 /**

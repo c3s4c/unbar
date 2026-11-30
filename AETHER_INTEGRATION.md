@@ -10,6 +10,11 @@ are.
 > CI** (2026-11-29: all three ABIs built at API 21, `libaether.so` present
 > in the APK, artifact `unbar-debug-apk-aether` — see [§6.4](#64-what-the-first-ci-build-proved-2026-11-29)).
 >
+> The backend's own settings (protocol, transport, scan mode, noise, IP
+> version, pinned endpoints, fragmentation, timers, log level) are exposed in
+> Settings and are passed to the core as CLI flags — see
+> [§5.1](#51-the-aether-settings-in-the-app).
+>
 > **What has *not* been verified:** the Aether backend has never been run on
 > a device. The DNS backend was tested on a device and works; the Aether
 > path (WARP provisioning, the tunnel, the watchdog) has only been checked
@@ -246,19 +251,56 @@ The Kotlin side is `AetherNative` (an `external` object in
 
 ### 4.3 The arguments Unbar passes
 
-`AetherBackend.start()` starts Aether with exactly these arguments (all of
-them verified against the pinned upstream revision's CLI parser):
+Since 1.0.53 the arguments are **not fixed**: they are built from the user's
+own Aether profile (Settings → Aether (Cloudflare WARP)) by
+`buildAetherArgs()` in `tunnel/AetherBackend.kt`. The builder emits these
+flags, all of them verified against the pinned upstream revision's CLI parser
+(`aether/src/cli.rs`) and its value tables (`aether/src/noize.rs`):
+
+| Setting (Settings screen) | Flag | Value | When it is passed |
+|---|---|---|---|
+| Protocol | `--masque` / `--wg` / `--gool` / `--mim` | — | always (the protocol itself) |
+| MASQUE transport | `--h3` / `--h2` | — | MASQUE and MASQUE-in-MASQUE |
+| Endpoint scan | `--scan` | `turbo` \| `balanced` \| `thorough` \| `verified` \| `ironclad` | always |
+| Noise profile | `--noize` | `off` \| `light` \| `balanced` \| `aggressive` | always |
+| IP version | `-4` / `-6` / `--dual` | — | always |
+| Data check | `--no-data-check` | — | only when the data check is **off** |
+| Quick reconnect | `--quick-reconnect` / `--no-quick-reconnect` | — | always |
+| HTTP/2 fragmentation | `--fragment` | — | MASQUE family over HTTP/2, when enabled |
+| Fragment size / delay | `--fragment-size` / `--fragment-delay` | bytes, or `min-max` | with fragmentation, when not empty |
+| Pinned endpoint | `--peer` | `host:port` | plain MASQUE, when not empty |
+| Pinned WireGuard endpoint | `--wg-peer` | `host:port` | WireGuard, when not empty |
+| Pinned GOOL inner endpoint | `--gool-peer` | `host:port` | GOOL, when not empty |
+| Pinned MIM outer / inner endpoint | `--mim-outer` / `--mim-inner` | `host:port` | MASQUE-in-MASQUE, when not empty |
+| Keepalive | `--keepalive` | seconds | WireGuard, when > 0 |
+| Validation timeout | `--validate-secs` | seconds | when > 0 |
+| Startup timeout | `--startup-secs` | seconds | MASQUE and MASQUE-in-MASQUE, when > 0 |
+| Reconnect delay | `--reconnect-secs` | seconds | when > 0 |
+| — | `--bind` | `127.0.0.1:<port>` | always |
+| — | `--config` | `<filesDir>/aether/aether.toml` | always |
+| Log level | `--log-level` | `error` \| `warn` \| `info` \| `debug` \| `trace` | always |
+
+The rules the flags themselves impose, and how the builder follows them:
+
+* **An empty or zero value means "Aether's own default"**, so the flag is not
+  passed at all. A fresh install therefore behaves exactly like the upstream
+  default run.
+* **Only one peer source is ever passed.** `--gool-peer` implies the GOOL
+  protocol, and MASQUE-in-MASQUE has two hops of its own (`--mim-outer` /
+  `--mim-inner`), so the generic `--peer` is used for plain MASQUE only.
+* **`--h2` / `--h3` mean something for the MASQUE family only** (plain MASQUE
+  and MASQUE-in-MASQUE, where both hops run on the same carrier), so they are
+  not passed for WireGuard or GOOL.
+* **`--fragment*` is an HTTP/2-over-TCP feature**, so it is passed for the
+  MASQUE family over HTTP/2 only.
+* **`--keepalive` is a WireGuard setting** and **`--startup-secs` a MASQUE
+  one**; the other timers are shared.
+
+The default profile therefore produces exactly this argv:
 
 ```
---masque                 use MASQUE (the default protocol)
---h3                     HTTP/3 (QUIC) for the MASQUE transport, named
-                         explicitly so Aether never asks which one to use
---scan balanced          the default scan mode (collect a few, keep the fastest)
--4                       IPv4 only
---bind 127.0.0.1:<port>  the loopback SOCKS5 listener
---config <filesDir>/aether/aether.toml
---quick-reconnect        reuse the last known working gateway
---log-level info|debug   info, or debug when diagnostic logs are on
+--masque --h3 --scan balanced --noize balanced -4 --quick-reconnect
+--bind 127.0.0.1:<port> --config <filesDir>/aether/aether.toml --log-level info
 ```
 
 No flag is invented: every one of them exists in the upstream `--help` text
@@ -275,11 +317,23 @@ read from stdin, and `prompt_line()` skips them when stdin is not a terminal —
 which is the case on Android — but then the *default* is used silently.
 Naming every choice makes the run deterministic and prompt-free.
 
-`--h3` in particular: without it Aether asks "HTTP/3 (QUIC) or HTTP/2 (TCP)?"
-(`select_masque_transport()`), and with `--h3` the choice is HTTP/3.
-A network that blocks UDP/443 needs the other transport: replace `--h3` with
-`--h2` in `AetherBackend.kt` (one line). Aether has no automatic fallback
-between the two.
+**Why they are arguments and never environment variables.** Aether's FFI
+takes an argv only (`aether_core_start(json array)`), and an OS environment
+variable would survive into the next run: `settings::fresh()` clears the
+in-process map, not the process environment. The whole profile is therefore
+passed as a JSON array of strings, and the array is logged to the in-app log
+(`Aether arguments: …`) before the core is started.
+
+**The value sets are the ones the upstream CODE accepts**, which is not always
+what the upstream guide says:
+
+* Scan modes: `turbo | balanced | thorough | verified | ironclad`
+  (`--stealth` is only an alias of `verified`).
+* Noise profiles: `off | light | balanced | aggressive`. In the upstream code
+  `balanced` maps to the "firewall" configuration and `aggressive` to the
+  "gfw" one; `firewall`, `gfw` and `heavy` are the legacy names for the same
+  two configurations, and an unknown name falls back to `balanced`.
+
 
 ### 4.4 Configuration and identity
 
@@ -292,6 +346,10 @@ between the two.
   registers a new identity (this is the slow part — the readiness timeout is
   180 s).
 * Unbar never reads or writes Aether's config files itself; Aether owns them.
+* The app's **default config** is therefore *not* a file in this directory:
+  it is `assets/aether/default-profile.json`, a **settings set** that is
+  seeded into DataStore (see [§5.1](#51-the-aether-settings-in-the-app)).
+  `aether.toml` and the identity files beside it are Aether's alone.
 
 ### 4.5 Readiness, health and shutdown
 
@@ -344,8 +402,9 @@ the user's MTU exactly as before.
 
 | File | Purpose |
 |---|---|
-| `android/app/src/main/java/com/breakthebarriers/unbar/tunnel/AetherBackend.kt` | The whole Aether-specific logic: library load, start/readiness, stop, health probe, stats, the JNI surface. |
+| `android/app/src/main/java/com/breakthebarriers/unbar/tunnel/AetherBackend.kt` | The whole Aether-specific logic: library load, start/readiness, stop, health probe, stats, the JNI surface, and the argv builder. |
 | `android/app/src/main/cpp/aether_jni.c` | JNI shim over Aether's C FFI. |
+| `android/app/src/main/assets/aether/default-profile.json` | The bundled **default Aether profile** (a settings set, not an identity file — see §4.4). |
 | `scripts/build-aether-android.sh` | Builds `libaether.so` for the three ABIs from the pinned upstream revision. |
 | `AETHER_INTEGRATION.md` | This document. |
 
@@ -353,14 +412,15 @@ the user's MTU exactly as before.
 
 | File | Change |
 |---|---|
-| `.../model/UnbarModels.kt` | `VpnBackend` enum, `AppSettings.vpnBackend`, `TunnelUiSnapshot.backend`. |
-| `.../data/datastore/SettingsRepository.kt` | `vpn_backend` key + `setVpnBackend()`. |
+| `.../model/UnbarModels.kt` | `VpnBackend` enum, `AppSettings.vpnBackend`, `TunnelUiSnapshot.backend`, the Aether enums and `AetherSettings`, `AppSettings.aether`. |
+| `.../data/datastore/SettingsRepository.kt` | `vpn_backend` key + `setVpnBackend()`, the 21 `aether_*` keys, the Aether setters, `seedAetherDefaults()`, `resetAetherSettings()`. |
 | `.../data/tunnel/TunnelManager.kt` | Backend-aware `markConnecting`/`markConnected`, a separate Aether stats loop, backend-aware `applyLiveSettings`. |
 | `.../tunnel/HevSocks5Tunnel.kt` | `udpMode`, `rejectQuic`, `rejectNonDnsUdp` (defaults keep the DNS path byte-for-byte identical). |
 | `.../service/UnbarVpnService.kt` | Backend dispatch for start/stop/teardown/reconnect, the Aether watchdog, nullable server handling. |
-| `.../ui/MainViewModel.kt` | `setVpnBackend()`, `aetherAvailable` (is the native library packaged?). |
-| `.../ui/screens/SettingsScreen.kt` | The backend chips in Settings → Connection. |
-| `.../ui/UnbarApp.kt` | Wiring of the two new callbacks. |
+| `.../ui/MainViewModel.kt` | `setVpnBackend()`, `aetherAvailable` (is the native library packaged?), the 19 Aether setters, `resetAetherSettings()`. |
+| `.../ui/screens/SettingsScreen.kt` | The backend chips in Settings → Connection, and the **Aether settings card** right after it. |
+| `.../ui/screens/HomeScreen.kt` | The backend-aware "connecting" text on the status card. |
+| `.../ui/UnbarApp.kt` | Wiring of the new callbacks. |
 | `.../UnbarApplication.kt` | `AetherBackend.logSink` → the in-app log. |
 | `android/app/src/main/res/values/strings.xml`, `values-fa/strings.xml` | The new labels (English + Persian). |
 | `android/app/src/main/cpp/Android.mk` | The unconditional `aether-jni` module (the Aether library itself is opened with `dlopen`, never linked). |
@@ -369,6 +429,107 @@ the user's MTU exactly as before.
 | `.gitignore` | `android/app/src/main/jniLibs/` and `.aether-build/` (the built libraries are never committed). |
 | `THIRD_PARTY.md` | Aether + its dependency licenses and the AGPL obligation. |
 | `README.md` (EN + FA) | The optional Aether backend and its API-level scheme. |
+
+---
+
+## 5.1 The Aether settings in the app
+
+### The card
+
+Settings → **Aether (Cloudflare WARP)** sits right after the Connection card
+(the card that chooses the backend). The card is **always visible and always
+editable**, even while the DNS backend is selected, so a profile can be
+prepared before the backend is switched. Nothing in it is read by the DNS
+backend.
+
+The groups are exactly the flags the upstream CLI has, and a group that does
+not apply to the selected protocol is not shown (and its values are not
+passed to the core):
+
+| Group | Shown for |
+|---|---|
+| Protocol | always (MASQUE, WireGuard, GOOL, MASQUE-in-MASQUE) |
+| MASQUE transport | MASQUE, MASQUE-in-MASQUE |
+| Endpoint scan | always |
+| Noise profile | always |
+| IP version | always |
+| Pinned endpoint | always — one field per protocol (`--peer`, `--wg-peer`, `--gool-peer`, `--mim-outer` + `--mim-inner`) |
+| HTTP/2 fragmentation | MASQUE family over HTTP/2 |
+| Quick reconnect, Data check | always |
+| Keepalive | WireGuard |
+| Validation timeout, Reconnect delay | MASQUE family, WireGuard |
+| Startup timeout | MASQUE family |
+| Log level | always |
+| Reset to defaults | always |
+
+The text fields save themselves 5 s after the user stops typing — the same
+rule as the other text fields in Settings, no Save button. Every value is
+validated in the repository, not in the UI, so a bad value can never reach
+the Aether core:
+
+* the fragment size and delay accept a single number or a `min-max` range,
+  and anything else becomes empty ("Aether's own default");
+* the timers are clamped to `>= 0`, and `0` means "Aether's own default";
+* the endpoints are trimmed.
+
+The settings take effect **on the next connect**, exactly like the backend
+choice itself: the running tunnel is never reconfigured under the user's
+feet.
+
+### The default profile (the bundled "default config")
+
+`android/app/src/main/assets/aether/default-profile.json` is the app's
+**default Aether settings set**. It is seeded into DataStore by
+`UnbarApplication.onCreate()` → `seedAetherDefaults()`, which writes **only
+the keys that are still missing**: a value the user changed is never
+overwritten, and the seeding is safe to run on every start. "Reset to
+defaults" removes all the Aether keys and re-seeds them from the same file.
+
+**This file is not an Aether identity file.** `aether.toml` is owned by
+Aether (`config.rs`: `PersistedIdentity`) and is written by Aether itself
+under `<filesDir>/aether/`. Unbar only creates the directory and names the
+path (`--config`); it never writes that file. A fresh install therefore has
+no WARP identity until the first connect registers one.
+
+The values in the file are the ones Aether itself falls back to, so a fresh
+install behaves exactly like the upstream default run: MASQUE over HTTP/3,
+balanced scan, balanced noise, IPv4, quick reconnect on, data check on, no
+fragmentation, no pinned endpoint, the upstream default timers, log level
+`info`.
+
+### The backend-aware text
+
+The connecting text follows the backend, in both languages:
+
+| Where | DNS backend | Aether backend |
+|---|---|---|
+| Home status card | "Establishing DNS tunnel…" | "Establishing WARP tunnel…" |
+| Foreground notification | the same | the same |
+
+The notification starts with a neutral "Establishing tunnel…" because the
+backend is not known yet when the notification is created; the service
+replaces it with the backend's own text as soon as it has read the settings
+(`connectingStatusRes()`). The backend name in the status card and in the
+history row comes from the same strings the Settings screen uses
+(`backend_aether` / `backend_unbar_dns`), so it follows the app's language.
+
+### What the DNS-only services do under Aether
+
+Aether resolves DNS **inside the WARP tunnel**, so Unbar's own DNS machinery
+has nothing to do there. The DNS-only services are suppressed, and the DNS
+backend's behaviour is unchanged:
+
+| Service | Under Aether |
+|---|---|
+| Resolver scan (the Scan button) | disabled, with the note "The Aether backend carries DNS inside the tunnel, so Unbar's resolver scan is not used." `TunnelManager.testResolvers()` also refuses to start a scan. |
+| Background resolver rescan | skipped (`maybeBackgroundRescan()` returns early) |
+| Path diagnostics (Settings → Path diagnostics) | stays empty — the per-path stats belong to the Go DNS core, which is not running |
+| TUN DNS server | `1.1.1.1` (Cloudflare's own resolver, reached through the tunnel) instead of `8.8.8.8` |
+| Resolver pool / custom resolvers | untouched and unused |
+
+The decision is made on the **stored** backend, not on the running one: the
+backend choice applies on the next connect, so the scan is skipped as soon as
+Aether is selected.
 
 ---
 
@@ -927,14 +1088,14 @@ outside the repository.
 | Byte counters | The Aether FFI has no counters. In VPN mode the hev bridge's `tx/rx` are used (real traffic totals); in SOCKS mode there is no TUN and no counters, so the totals stay 0. |
 | Aether logs | Aether logs through `env_logger`/stderr (logcat under the `Aether`/`aether` tags), not through Unbar's `LogStore`. Only Unbar's own lifecycle lines appear on the Logs screen. |
 | Go-only features | Resolver discovery, the resolver pool, the quality score, dial-error diagnostics, per-path stats and the bandwidth limit are properties of the Go core and do not exist with Aether. `TunnelManager.applyLiveSettings()` says so in the log instead of pretending to apply them. |
-| QUIC / HTTP-2 | Aether's MASQUE transport is HTTP/3 (QUIC) by default (`--h3`). On a network that blocks UDP/443, `--h2` (HTTP/2 over TCP) is the upstream fallback — but Aether has no automatic fallback between the two, so `--h2` has to be chosen in `AetherBackend.kt` (one line). This is a runtime tuning decision and is not switched on by default. |
+| QUIC / HTTP-2 | Aether's MASQUE transport is HTTP/3 (QUIC) by default (`--h3`). On a network that blocks UDP/443, HTTP/2 over TCP (`--h2`) is the upstream fallback — but Aether has no automatic fallback between the two, so the transport has to be chosen by hand. It is a **setting** now (Settings → Aether → MASQUE transport), not a source change. |
 | MTU | Aether's inner stack carries 1280 bytes on HTTP/3, so the TUN and the bridge are capped at 1280 when the Aether backend is selected. The DNS backend keeps the user's MTU. |
-| Fragmentation | Aether's `--fragment` (TLS ClientHello fragmentation, aimed at networks that reset the WARP API's SNI) is not enabled by default. |
+| Fragmentation | Aether's `--fragment` (TLS ClientHello fragmentation, aimed at networks that reset the WARP API's SNI) is off by default and is a **setting** (Settings → Aether → HTTP/2 fragmentation), shown only for the MASQUE family over HTTP/2 — the only transport it applies to. |
 | Android only | The iOS app is untouched; Aether is Android-only. |
 | Android version | The Aether backend needs the API level the library was built for. The library is built for the app's own minimum (**API 21**) whenever that compiles, so the backend works on every device Unbar supports. **This is now confirmed: the first CI build produced API-21 libraries for all three ABIs** ([§6.4](#64-what-the-first-ci-build-proved-2026-11-29)). The per-ABI fallback to **API 29** (upstream's own level — see [§6.3](#63-api-level)) exists only as a safety net and has not been needed. |
 | API-21 build unverified | **RESOLVED 2026-11-29** — upstream Aether's dependency tree compiles at API 21 for all three ABIs; the fallback was never used. |
 | First connect | The first Aether connect registers a WARP identity; it can take a while (the readiness timeout is 180 s). |
-| No WireGuard mode | Only MASQUE is used (`--masque`); classic WireGuard (`--wg`) is not exposed in the UI. |
+| All protocols exposed | MASQUE, WireGuard, GOOL and MASQUE-in-MASQUE are all selectable in Settings → Aether → Protocol, and the flags they need are passed to the core. None of them has been run on a device yet — the device test below starts with the default MASQUE profile. |
 
 ---
 
@@ -1029,6 +1190,18 @@ never been run on real hardware.
     the watchdog must reconnect after two failed probes.
 14. **Device:** switch the backend while connected and reconnect — the old
     backend must be torn down and the new one started.
+15. **Device (the settings card):** Settings → Aether — the card is visible and
+    editable with the DNS backend selected, the summary line shows the values
+    that will be passed, "Reset to defaults" restores the bundled profile, and
+    a changed value is kept across an app restart (only the keys the user
+    never touched are seeded from `assets/aether/default-profile.json`).
+16. **Device (the DNS-only services):** with Aether selected, the Scan button
+    is disabled and says why, the Path diagnostics panel stays empty, and the
+    TUN's DNS server is `1.1.1.1` (visible in the VPN's configuration, or in
+    `adb shell dumpsys connectivity`).
+17. **Device (the log):** the Logs screen shows the line
+    `Aether arguments: …` with the whole argv, so the profile that was really
+    passed can be read back after a connect.
 
 ---
 

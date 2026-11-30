@@ -15,6 +15,124 @@ enum class VpnBackend {
     AETHER
 }
 
+// --- Aether (Cloudflare WARP) backend settings ---------------------------
+//
+// Every value here maps to exactly one upstream Aether CLI flag (see
+// aether/src/cli.rs at the pinned revision). The enum NAMES are what
+// DataStore stores (the repository's parseEnum() is case-sensitive and
+// uses enumValueOf, like every other enum in this file); the Aether
+// wire values are lower-case and are produced by the argument builder
+// in tunnel/AetherBackend.kt, never here.
+//
+// The names and the value sets are the ones the upstream CODE accepts,
+// which is not always what the upstream guide says:
+//   * scan modes: turbo | balanced | thorough | verified | ironclad
+//     ("--stealth" is only an alias of "verified")
+//   * noise profiles: off | light | balanced | aggressive
+//     ("firewall", "gfw" and "heavy" are legacy aliases of the
+//     balanced/aggressive/off profiles)
+
+enum class AetherProtocol {
+    MASQUE,
+    WIREGUARD,
+    GOOL,
+    MIM
+}
+
+// The MASQUE transport: H3 = HTTP/3 over QUIC (UDP/443), H2 = HTTP/2
+// over TCP. Only MASQUE (and MIM) use it.
+enum class AetherTransport {
+    H3,
+    H2
+}
+
+// How hard Aether hunts for a working Cloudflare edge.
+enum class AetherScanMode {
+    TURBO,
+    BALANCED,
+    THOROUGH,
+    VERIFIED,
+    IRONCLAD
+}
+
+// The junk-packet / camouflage profile Aether applies to the tunnel.
+enum class AetherNoise {
+    OFF,
+    LIGHT,
+    BALANCED,
+    AGGRESSIVE
+}
+
+// Which IP version the tunnel uses.
+enum class AetherIpVersion {
+    V4,
+    V6,
+    DUAL
+}
+
+enum class AetherLogLevel {
+    ERROR,
+    WARN,
+    INFO,
+    DEBUG,
+    TRACE
+}
+
+/**
+ * The Aether backend's own settings. They are stored separately from
+ * the Unbar DNS settings and only take effect when the Aether backend
+ * is the selected one (see VpnBackend) — the DNS backend keeps its
+ * exact behaviour and never reads them.
+ *
+ * The defaults are the same values Aether itself falls back to when a
+ * setting is not given, so a fresh install behaves exactly like the
+ * upstream default run.
+ */
+data class AetherSettings(
+    val protocol: AetherProtocol = AetherProtocol.MASQUE,
+    val transport: AetherTransport = AetherTransport.H3,
+    val scanMode: AetherScanMode = AetherScanMode.BALANCED,
+    val noise: AetherNoise = AetherNoise.BALANCED,
+    val ipVersion: AetherIpVersion = AetherIpVersion.V4,
+    // Reuse the last working gateway instead of scanning again.
+    val quickReconnect: Boolean = true,
+    // Verify that data actually flows through the tunnel before
+    // serving it. Turning it off skips that check.
+    val dataCheck: Boolean = true,
+    // HTTP/2 fragmentation (MASQUE over HTTP/2 only).
+    val fragment: Boolean = false,
+    // Fragment size in bytes, or a "min-max" range. Empty = Aether's
+    // own default (8-16 bytes).
+    val fragmentSize: String = "",
+    // Fragment delay in milliseconds, or a "min-max" range. Empty =
+    // Aether's own default (2-10 ms).
+    val fragmentDelay: String = "",
+    // A pinned Cloudflare edge ("host:port"). Empty = Aether scans.
+    val peer: String = "",
+    // The same, but for the WireGuard protocol specifically.
+    val wgPeer: String = "",
+    // The same, but for the GOOL protocol specifically. Aether treats
+    // this flag as "GOOL with this inner peer".
+    val goolPeer: String = "",
+    // MASQUE-in-MASQUE has two hops: the outer one the local network
+    // sees and the inner one reached through it. Aether requires them
+    // to be different addresses.
+    val mimOuterPeer: String = "",
+    val mimInnerPeer: String = "",
+    // WireGuard keepalive in seconds. 0 = Aether's own default (5 s).
+    val keepaliveSecs: Int = 0,
+    // How long a tunnel validation may take, in seconds. 0 = Aether's
+    // own default.
+    val validateSecs: Int = 0,
+    // How long the MASQUE startup may take, in seconds. 0 = Aether's
+    // own default.
+    val startupSecs: Int = 0,
+    // How long Aether waits before reconnecting, in seconds. 0 =
+    // Aether's own default.
+    val reconnectSecs: Int = 0,
+    val logLevel: AetherLogLevel = AetherLogLevel.INFO
+)
+
 enum class ResolverMode {
     DISCOVERY,
     POOL,
@@ -191,6 +309,10 @@ data class AppSettings(
     // the default so existing installs keep their exact behaviour;
     // Aether is opt-in and only takes effect on the next connect.
     val vpnBackend: VpnBackend = VpnBackend.UNBAR_DNS,
+    // The Aether backend's own settings. They are inert while the DNS
+    // backend is selected and are read fresh at connect time when the
+    // Aether backend is selected.
+    val aether: AetherSettings = AetherSettings(),
     val activeServerId: Long? = null,
     // Resolver Discovery only (Pool / Manual / Extra are gone).
     // (1.0.16): there is no on/off toggle or country field any

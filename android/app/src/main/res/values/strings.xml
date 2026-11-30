@@ -13,6 +13,11 @@
     <string name="status_not_protected">You are not protected!</string>
     <string name="status_protected">You are protected.</string>
     <string name="status_connecting">Establishing DNS tunnel…</string>
+    <!-- The backend is not known yet when the notification starts;
+         the service replaces this with the backend's own text as soon
+         as it has read the settings. -->
+    <string name="status_connecting_generic">Establishing tunnel…</string>
+    <string name="status_connecting_aether">Establishing WARP tunnel…</string>
     <string name="status_disconnecting">Disconnecting…</string>
     <string name="status_error">Connection failed</string>
     <string name="no_server_configured">No server configured. Add your own server first.</string>
@@ -64,6 +69,82 @@
     <string name="backend_aether">Aether (WARP)</string>
     <string name="backend_explanation">The backend carries your traffic. The change applies on the next connect.</string>
     <string name="backend_aether_unavailable">Aether is not available on this device (the native library is missing, or it needs a newer Android than this device runs).</string>
+
+    <!-- Aether backend settings (Cloudflare WARP). The card sits right
+         after the Connection card; every setting is used only when the
+         Aether backend is the selected one. -->
+    <string name="section_aether">Aether (Cloudflare WARP)</string>
+    <string name="aether_applies_on_reconnect">These settings belong to the Aether backend and apply on the next connect.</string>
+    <string name="aether_first_connect_note">The first connection registers your Cloudflare WARP identity and can take up to 3 minutes.</string>
+    <string name="aether_dns_not_used">The Aether backend carries DNS inside the tunnel, so Unbar\'s resolver scan is not used.</string>
+    <string name="aether_reset_defaults">Reset to defaults</string>
+    <string name="aether_summary">%1$s · %2$s · %3$s · %4$s</string>
+
+    <string name="aether_protocol_label">Protocol</string>
+    <string name="aether_protocol_masque">MASQUE</string>
+    <string name="aether_protocol_wireguard">WireGuard</string>
+    <string name="aether_protocol_gool">GOOL</string>
+    <string name="aether_protocol_mim">MASQUE-in-MASQUE</string>
+    <string name="aether_protocol_note">How the tunnel reaches Cloudflare. MASQUE is the default; WireGuard is the older, simpler one.</string>
+
+    <string name="aether_transport_label">MASQUE transport</string>
+    <string name="aether_transport_h3">HTTP/3 (QUIC)</string>
+    <string name="aether_transport_h2">HTTP/2 (TCP)</string>
+    <string name="aether_transport_not_applicable">—</string>
+    <string name="aether_transport_note">HTTP/3 runs over UDP/443. If your network blocks it, use HTTP/2 — it runs over TCP and works almost everywhere.</string>
+
+    <string name="aether_scan_label">Endpoint scan</string>
+    <string name="aether_scan_turbo">Turbo</string>
+    <string name="aether_scan_balanced">Balanced</string>
+    <string name="aether_scan_thorough">Thorough</string>
+    <string name="aether_scan_verified">Verified</string>
+    <string name="aether_scan_ironclad">Ironclad</string>
+    <string name="aether_scan_note">How hard Aether hunts for a working Cloudflare edge. Turbo is the fastest, Ironclad the most thorough.</string>
+
+    <string name="aether_noise_label">Noise profile</string>
+    <string name="aether_noise_off">Off</string>
+    <string name="aether_noise_light">Light</string>
+    <string name="aether_noise_balanced">Balanced</string>
+    <string name="aether_noise_aggressive">Aggressive</string>
+    <string name="aether_noise_note">The junk packets Aether mixes into the tunnel so it looks less like a tunnel.</string>
+
+    <string name="aether_ip_label">IP version</string>
+    <string name="aether_ip_v4">IPv4</string>
+    <string name="aether_ip_v6">IPv6</string>
+    <string name="aether_ip_dual">Dual</string>
+
+    <string name="aether_peer_label">Pinned endpoint</string>
+    <string name="aether_peer_hint">A Cloudflare edge as host:port. Leave empty and Aether finds one by itself.</string>
+    <string name="aether_wg_peer_label">Pinned WireGuard endpoint</string>
+    <string name="aether_gool_peer_label">Pinned GOOL inner endpoint</string>
+    <string name="aether_mim_outer_peer_label">Pinned outer endpoint (MASQUE-in-MASQUE)</string>
+    <string name="aether_mim_inner_peer_label">Pinned inner endpoint (MASQUE-in-MASQUE)</string>
+    <string name="aether_mim_peer_hint">A Cloudflare edge as host:port. The two hops must be different addresses; leave empty and Aether finds both.</string>
+
+    <string name="aether_fragment_label">HTTP/2 fragmentation</string>
+    <string name="aether_fragment_size_label">Fragment size (bytes, or min-max)</string>
+    <string name="aether_fragment_delay_label">Fragment delay (ms, or min-max)</string>
+    <string name="aether_fragment_size_hint">Bytes, or a min-max range. Empty = Aether\'s own default.</string>
+    <string name="aether_fragment_delay_hint">Milliseconds, or a min-max range. Empty = Aether\'s own default.</string>
+    <string name="aether_fragment_note">Splits the HTTP/2 stream into small pieces with a delay between them. Empty means Aether\'s own default (8–16 bytes, 2–10 ms).</string>
+
+    <string name="aether_quick_reconnect_label">Quick reconnect</string>
+    <string name="aether_quick_reconnect_note">Reuse the last working gateway instead of scanning for a new one.</string>
+    <string name="aether_data_check_label">Data check</string>
+    <string name="aether_data_check_note">Verify that data really flows through the tunnel before serving it.</string>
+
+    <string name="aether_keepalive_label">Keepalive (seconds)</string>
+    <string name="aether_validate_label">Validation timeout (seconds)</string>
+    <string name="aether_startup_label">Startup timeout (seconds)</string>
+    <string name="aether_reconnect_label">Reconnect delay (seconds)</string>
+    <string name="aether_timers_note">0 means Aether\'s own default.</string>
+
+    <string name="aether_log_level_label">Log level</string>
+    <string name="aether_log_level_error">Error</string>
+    <string name="aether_log_level_warn">Warning</string>
+    <string name="aether_log_level_info">Info</string>
+    <string name="aether_log_level_debug">Debug</string>
+    <string name="aether_log_level_trace">Trace</string>
     <!-- (1.0.52): short labels for the status-card mode switcher — the
          full "VPN Mode" / "SOCKS Mode" strings do not fit the badge slot. -->
     <string name="mode_short_vpn">VPN</string>

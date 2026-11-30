@@ -26,6 +26,7 @@ import com.breakthebarriers.unbar.model.PerAppRoutingMode
 import com.breakthebarriers.unbar.model.VpnBackend
 import com.breakthebarriers.unbar.tunnel.AetherBackend
 import com.breakthebarriers.unbar.tunnel.HevSocks5Tunnel
+import com.breakthebarriers.unbar.tunnel.effectiveAetherLogLevel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -169,7 +170,11 @@ class UnbarVpnService : VpnService() {
                 // A user-initiated connect supersedes any offline
                 // pause (e.g. Connect tapped while paused).
                 networkPaused = false
-                startForegroundWithNotification(getString(R.string.status_connecting))
+                // The backend is not known yet (the settings are read
+                // in the connect job), so the notification starts with
+                // a neutral line and is replaced by the backend's own
+                // text as soon as the settings are read.
+                startForegroundWithNotification(getString(R.string.status_connecting_generic))
                 startTunnel()
                 return START_STICKY
             }
@@ -280,6 +285,10 @@ class UnbarVpnService : VpnService() {
             }
             var settings = loadedSettings.copy(mtu = effectiveMtu)
             val backend = settings.vpnBackend
+            // The notification now knows which backend it is waiting
+            // for: "Establishing DNS tunnel…" or "Establishing WARP
+            // tunnel…".
+            updateNotification(getString(connectingStatusRes(backend)))
             // Aether's own stack carries the tunnel at an MTU of 1280
             // (its default HTTP/3 transport). A larger TUN MTU would
             // hand it segments it cannot carry, so the TUN and the
@@ -426,7 +435,8 @@ class UnbarVpnService : VpnService() {
                         val aether = AetherBackend.start(
                             applicationContext,
                             hevPort,
-                            if (settings.diagnosticLogsEnabled) "debug" else "info"
+                            settings.aether,
+                            effectiveAetherLogLevel(settings.aether, settings.diagnosticLogsEnabled)
                         )
                         if (aether.isFailure) {
                             throw aether.exceptionOrNull()
@@ -489,7 +499,8 @@ class UnbarVpnService : VpnService() {
                         val aether = AetherBackend.start(
                             applicationContext,
                             settings.socksPort,
-                            if (settings.diagnosticLogsEnabled) "debug" else "info"
+                            settings.aether,
+                            effectiveAetherLogLevel(settings.aether, settings.diagnosticLogsEnabled)
                         )
                         if (aether.isFailure) {
                             throw aether.exceptionOrNull()
@@ -569,6 +580,18 @@ class UnbarVpnService : VpnService() {
     }
 
     /**
+     * The "connecting" text of the foreground notification, per
+     * backend: the DNS tunnel says "DNS", the Aether/WARP client says
+     * "WARP".
+     */
+    private fun connectingStatusRes(backend: VpnBackend): Int =
+        if (backend == VpnBackend.AETHER) {
+            R.string.status_connecting_aether
+        } else {
+            R.string.status_connecting
+        }
+
+    /**
      * Builds the Android TUN interface following the strict routing order:
      * 1. Per-app routing (and always excluding Unbar itself so outbound DNS does not loop into TUN)
      * 2. Iran geo bypass + custom bypass (handled inside core before tunneling)
@@ -595,7 +618,14 @@ class UnbarVpnService : VpnService() {
             // the DNS tunnel (FWD_UDP / DNS-via-DoH in VPN mode;
             // UDP ASSOCIATE for SOCKS-mode clients), so no
             // DNS ever leaves the tunnel unprotected.
-            .addDnsServer("8.8.8.8")
+            //
+            // The Aether backend carries the DNS itself (it resolves
+            // inside the WARP tunnel), so there is no Go core to
+            // intercept anything there: the query travels TUN -> hev
+            // -> Aether's SOCKS5 -> WARP. 1.1.1.1 is used for it, the
+            // resolver Cloudflare's own edge answers with; the DNS
+            // backend keeps 8.8.8.8 exactly as before.
+            .addDnsServer(if (settings.vpnBackend == VpnBackend.AETHER) "1.1.1.1" else "8.8.8.8")
             // Non-blocking TUN fd (1.0.13): the bridge never sets
             // O_NONBLOCK on the fd itself, so its blocking mode
             // comes entirely from this Builder call.
